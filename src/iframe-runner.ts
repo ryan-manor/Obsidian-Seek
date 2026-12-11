@@ -689,11 +689,51 @@ function sliceAndRenormalize(vec, targetDim) {
 // fragment-suffixed dynamic import. The module map keys on the full URL
 // (fragment included) so '#seek-gen-2' is a distinct instance, while fetch
 // strips the fragment — same HTTP cache entry, no re-download.
+// Offline loads (GH #11). tx.js 4.2.0's file DISCOVERY ignores the pinned
+// revision: pipeline() calls get_pipeline_files(task, model, {device, dtype})
+// with no revision, so get_config fetches /resolve/main/config.json, and
+// AutoTokenizer's get_tokenizer_files probes /resolve/main/tokenizer_config.json
+// with {} options. Our files are cached under /resolve/<sha>/, so those probes
+// miss transformers-cache and hit the network. Offline that throws
+// "Failed to fetch" (config: fatal, every dtype and the wasm path fail) or
+// reads as "no tokenizer files" (tokenizerConfig undefined -> "reading
+// 'tokenizer_class'"). Online it only costs an extra request, which is why
+// it went unnoticed. Fix: when the network itself fails (fetch rejects, not
+// an HTTP error status), answer from transformers-cache, trying the URL as-is
+// and then with /resolve/main/ swapped for the pinned revision.
+const TX_CACHE_NAME = 'transformers-cache';
+function makeOfflineFetch(baseFetch, revision, openCache) {
+    return async function offlineFetch(input, init) {
+        try {
+            return await baseFetch(input, init);
+        } catch (err) {
+            const url = typeof input === 'string' ? input : (input && (input.url || input.href)) || String(input);
+            let cache = null;
+            try { cache = await openCache(TX_CACHE_NAME); } catch (_) { cache = null; }
+            if (cache) {
+                const keys = [url];
+                if (revision && revision !== 'main' && url.includes('/resolve/main/')) {
+                    keys.push(url.replace('/resolve/main/', '/resolve/' + revision + '/'));
+                }
+                for (const k of keys) {
+                    let hit;
+                    try { hit = await cache.match(k); } catch (_) { hit = undefined; }
+                    if (hit) return hit;
+                }
+            }
+            throw err;
+        }
+    };
+}
+
 let importGen = 0;
-async function freshTransformers(modelId) {
+async function freshTransformers(modelId, revision) {
     importGen++;
     const mod = await import(CDN_URL + (importGen > 1 ? '#seek-gen-' + importGen : ''));
     const { pipeline: createPipeline, env, AutoTokenizer } = mod;
+    if (typeof caches !== 'undefined' && typeof env.fetch === 'function') {
+        env.fetch = makeOfflineFetch(env.fetch, revision, (n) => caches.open(n));
+    }
     // Phase-5 local-model override: a model id with a URL scheme
     // (app://local/..., capacitor://..., http(s)://) that isn't the HF
     // hub means load LOCAL weights. transformers.js then path-joins the
@@ -712,7 +752,7 @@ async function freshTransformers(modelId) {
 // never creates an ORT session. Idempotent — a second call no-ops.
 async function loadTokenizer(modelId, revision) {
     if (standaloneTokenizer || pipeline) return { ok: true, cached: true };
-    const { AutoTokenizer } = await freshTransformers(modelId);
+    const { AutoTokenizer } = await freshTransformers(modelId, revision);
     if (!AutoTokenizer) throw new Error('transformers.js export missing AutoTokenizer — API changed?');
     const tok = await AutoTokenizer.from_pretrained(modelId, revision ? { revision } : {});
     // A model load that landed during the parse brought its own tokenizer;
@@ -779,7 +819,7 @@ async function tryWebgpu(modelId, preferredDtype, revision) {
         // model_no_gather_q4 variant doesn't exist (and isn't needed). Load the
         // stock onnx-community file per dtype: model_q4.onnx / model.onnx (fp32).
         try {
-            const { createPipeline, env } = await freshTransformers(modelId);
+            const { createPipeline, env } = await freshTransformers(modelId, revision);
             const glue = overrideWebkitGlueForWebgpu(env);
             try {
                 // storageBufferCacheMode (2026-06-14, proven reachable via
@@ -883,7 +923,7 @@ async function loadWgsl(modelId, revision, dtype) {
         throw e;
     }
     try {
-        const { AutoTokenizer } = await freshTransformers(modelId);
+        const { AutoTokenizer } = await freshTransformers(modelId, revision);
         const tokenizer = await AutoTokenizer.from_pretrained(modelId, revision ? { revision } : {});
         const config = JSON.parse(new TextDecoder().decode(await wgslFetch(modelId, revision, 'config.json')));
         let weights = W.loadGraniteWeights(await wgslFetch(modelId, revision, 'onnx/model_' + dtype + '.onnx'), config);
@@ -1123,7 +1163,7 @@ async function loadModel(modelId, requestedDevice, requestedDtype, skipWarmup, r
     if (typeof Worker === 'function') {
         proxyAttempted = true;
         try {
-            const { createPipeline, env } = await freshTransformers(modelId);
+            const { createPipeline, env } = await freshTransformers(modelId, revision);
             wasmGlue = overrideGlueForWasm(env);
             env.backends.onnx.wasm.proxy = true;
             pipeline = await createPipeline('feature-extraction', modelId, { device: 'wasm', dtype: requestedDtype, ...(revision ? { revision } : {}) });
@@ -1147,13 +1187,13 @@ async function loadModel(modelId, requestedDevice, requestedDtype, skipWarmup, r
     // + multithread explicitly disabled (the conservative path the runtime
     // would have picked if detection had worked).
     try {
-        const { createPipeline, env } = await freshTransformers(modelId);
+        const { createPipeline, env } = await freshTransformers(modelId, revision);
         wasmGlue = overrideGlueForWasm(env);
         pipeline = await createPipeline('feature-extraction', modelId, { device: 'wasm', dtype: requestedDtype, ...(revision ? { revision } : {}) });
     } catch (e) {
         if (!String(e).includes('no available backend')) throw wasmFail(e);
         try {
-            const { createPipeline, env } = await freshTransformers(modelId);
+            const { createPipeline, env } = await freshTransformers(modelId, revision);
             wasmGlue = overrideGlueForWasm(env);
             env.backends.onnx.wasm.simd = false;
             env.backends.onnx.wasm.numThreads = 1;

@@ -119,6 +119,53 @@ describe('iframe child WASM fallback — preserves the WebGPU failure cause', ()
     });
 });
 
+// GH #11: tx.js 4.2.0 discovers files with revision 'main' even when we pin a
+// commit, so offline those probes miss transformers-cache and the load dies with
+// "Failed to fetch". The child wraps env.fetch to answer network failures from
+// the cache, trying the pinned-revision key for /resolve/main/ URLs.
+describe('iframe child offline fetch — cache fallback (GH #11)', () => {
+    const script = buildChildScript('https://example.com/cdn', 384);
+    const start = script.indexOf('function makeOfflineFetch');
+    const end = script.indexOf('\n}\n', start) + 2;
+    type F = (input: string, init?: unknown) => Promise<unknown>;
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval
+    const makeOfflineFetch = new Function('TX_CACHE_NAME', script.slice(start, end) + '\nreturn makeOfflineFetch;')('transformers-cache') as
+        (base: F, revision: string | null, open: (n: string) => Promise<{ match: (k: string) => Promise<unknown> }>) => F;
+    const SHA = 'abc123';
+    const pinned = 'https://huggingface.co/org/model/resolve/' + SHA + '/config.json';
+    const store = new Map<string, unknown>([[pinned, 'CACHED_CONFIG']]);
+    const open = async () => ({ match: async (k: string) => store.get(k) });
+    const offline: F = async () => { throw new TypeError('Failed to fetch'); };
+
+    it('is installed on every fresh transformers.js instance', () => {
+        const fnStart = script.indexOf('async function freshTransformers(modelId, revision)');
+        expect(fnStart).toBeGreaterThan(-1);
+        expect(script.indexOf('env.fetch = makeOfflineFetch(env.fetch, revision', fnStart)).toBeGreaterThan(fnStart);
+        expect(script).not.toMatch(/await freshTransformers\(modelId\)/);
+    });
+
+    it('maps a failed /resolve/main/ request to the pinned-revision cache entry', async () => {
+        const f = makeOfflineFetch(offline, SHA, open);
+        await expect(f('https://huggingface.co/org/model/resolve/main/config.json')).resolves.toBe('CACHED_CONFIG');
+    });
+
+    it('serves an exact cache hit for any URL when the network fails', async () => {
+        const f = makeOfflineFetch(offline, null, open);
+        await expect(f(pinned)).resolves.toBe('CACHED_CONFIG');
+    });
+
+    it('rethrows the network error when nothing is cached', async () => {
+        const f = makeOfflineFetch(offline, SHA, open);
+        await expect(f('https://huggingface.co/org/model/resolve/main/tokenizer.json')).rejects.toThrow('Failed to fetch');
+    });
+
+    it('passes online responses through untouched, including HTTP errors', async () => {
+        const res404 = { status: 404 };
+        const f = makeOfflineFetch(async () => res404, SHA, open);
+        await expect(f('https://huggingface.co/org/model/resolve/main/config.json')).resolves.toBe(res404);
+    });
+});
+
 // A WebGPU call that hangs (rather than rejects) must not strand the Seek-engine
 // load until the parent's 180 s RPC timeout: each GPU step is bounded so the
 // load throws and loadModel falls back to ORT WASM (Android WebView drivers).
