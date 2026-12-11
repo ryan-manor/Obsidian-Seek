@@ -2,7 +2,7 @@
 
 All notable changes to Seek are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 1.3.1
 
 ### Fixed
 - Seek works offline again. With no network the model failed to load ("model load failed on both paths ... Failed to fetch") even though it was already downloaded. Seek now loads it from the local cache.
