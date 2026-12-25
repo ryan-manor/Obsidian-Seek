@@ -14,7 +14,7 @@
 
 import type { Chunk } from './types';
 import { INDEX_EXP } from './dense-exp';
-import { activePassageSpec, paragraphPass } from './para-chunks';
+import { PARAGRAPH_PASSAGES, paragraphPass } from './para-chunks';
 import { chunkIdFor } from './chunker';
 import { enforceTokenBudget, memoCounter, type CountTokens, type TokenBudgetResult } from './token-budget';
 
@@ -107,11 +107,11 @@ export async function collapseSmallNotes(chunks: Chunk[], countTokens: CountToke
     return out;
 }
 
-// The producer pipeline after chunkContent: small-note collapse, the token budget, then paragraph passages
-// when that setting is on. Every path whose chunk_ids must match the index goes through this function.
+// The producer pipeline after chunkContent: small-note collapse, the token budget, then paragraph
+// passages. Every path whose chunk_ids must match the index goes through this function.
 export async function packChunks(chunks: Chunk[], countTokens: CountTokens): Promise<TokenBudgetResult> {
     countTokens = memoCounter(countTokens);
     const r = await enforceTokenBudget(await collapseSmallNotes(chunks, countTokens), countTokens, INDEX_EXP.tokenBudget);
-    const spec = INDEX_EXP.paraChunks ?? activePassageSpec();
+    const spec = INDEX_EXP.paraChunks ?? PARAGRAPH_PASSAGES;
     return spec ? paragraphPass(r, countTokens, spec) : r;
 }

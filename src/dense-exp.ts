@@ -9,7 +9,7 @@ import { embedInput, type CountTokens } from './token-budget';
 export const INDEX_EXP: {
     tokenBudget: number;          // enforceTokenBudget cap (512 = shipped)
     embedStyle: '' | 'nosuffix';   // what embedInput composes ('' = shipped)
-    paraChunks: PassageSpec | null;   // other sizes than the paragraphChunks setting's (para-chunks.ts); wins over it
+    paraChunks: PassageSpec | false | null;   // other sizes than PARAGRAPH_PASSAGES (para-chunks.ts); false = whole sections
     smallNote: number;            // small-note.ts collapse floor, tokens (64 = shipped)
 } = { tokenBudget: 512, embedStyle: '', paraChunks: null, smallNote: 64 };
 

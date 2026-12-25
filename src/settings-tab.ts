@@ -260,15 +260,6 @@ export class SeekSettingTab extends PluginSettingTab {
             .addToggle(t => t.setValue(this.s.indexBases).onChange(async v => { this.s.indexBases = v; await this.save(); }));
 
         new Setting(adv)
-            .setName('Paragraph passages')
-            .setDesc('Index long sections as separate paragraph-sized passages, so a search can match one paragraph instead of the whole section. The index grows by about a third. Needs a full reindex, on or off.')
-            .addToggle(t => t.setValue(this.s.paragraphChunks).onChange(async v => {
-                this.s.paragraphChunks = v;
-                await this.plugin.onChunkingSettingChanged();
-                this.rerender();
-            }));
-
-        new Setting(adv)
             .setName('Honor excluded folders')
             .setDesc("Skip files in Obsidian's Settings → Files & Links → Excluded files (e.g. Archive). Takes effect on the next full reindex.")
             .addToggle(t => t.setValue(this.s.honorIgnoredFolders).onChange(async v => { this.s.honorIgnoredFolders = v; await this.save(); }));
@@ -897,23 +888,14 @@ export class SeekSettingTab extends PluginSettingTab {
         if (this.resetConfirm) {
             new Setting(containerEl)
                 .setName('Reset to defaults')
-                .setDesc(this.s.paragraphChunks !== DEFAULT_SETTINGS.paragraphChunks
-                    ? 'Restores the default configuration for all Seek settings. This turns paragraph passages back on, so the index will need a full reindex.'
-                    : 'Restores the default configuration for all Seek settings. Your index will not be rebuilt.')
+                .setDesc('Restores the default configuration for all Seek settings. Your index will not be rebuilt.')
                 .addButton(b => b.setButtonText('Cancel').onClick(() => { this.resetConfirm = false; this.rerender(); }))
                 .addButton(b => b.setButtonText('Reset settings').setWarning().onClick(async () => {
                     // Compute is per-device localStorage, not part of data.json, so it is untouched.
-                    const chunkingChanged = this.s.paragraphChunks !== DEFAULT_SETTINGS.paragraphChunks;
                     Object.assign(this.s, DEFAULT_SETTINGS);
                     this.resetConfirm = false;
-                    if (chunkingChanged) {
-                        // Same path as the toggle: it applies the chunking and flags the index.
-                        await this.plugin.onChunkingSettingChanged();
-                        new Notice('Seek: settings restored to defaults. Paragraph passages changed, so the index needs a full reindex.', 8000);
-                    } else {
-                        await this.save();
-                        new Notice('Seek: settings restored to defaults. Your index was not rebuilt.', 6000);
-                    }
+                    await this.save();
+                    new Notice('Seek: settings restored to defaults. Your index was not rebuilt.', 6000);
                     this.rerender();
                 }));
             return;

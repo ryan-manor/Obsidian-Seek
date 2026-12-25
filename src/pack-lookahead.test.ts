@@ -6,7 +6,7 @@ import type { TFile } from 'obsidian';
 import { Scenario } from './test-harness/scenario';
 import { packTogether, LOOKAHEAD_BYTES } from './pack-lookahead';
 import { packChunks } from './small-note';
-import { setParagraphChunks } from './para-chunks';
+import { INDEX_EXP } from './dense-exp';
 import { MarkdownChunker } from './chunker';
 import type { IndexCompleteEntry } from './types';
 
@@ -35,7 +35,7 @@ function corpus(n: number): Record<string, string> {
 interface Opts { paragraphs?: boolean; notes?: Record<string, string>; setup?: (s: Scenario, files: Map<string, TFile>) => void; isPaused?: () => boolean; }
 async function index(lookahead: number, o: Opts = {}) {
     const s = new Scenario();
-    s.settings.paragraphChunks = o.paragraphs ?? false;
+    INDEX_EXP.paraChunks = o.paragraphs ? null : false;   // null = the shipped passages
     let t = 1000;
     for (const [p, body] of Object.entries(o.notes ?? corpus(80))) s.vault.write(p, body, t++);
     await s.boot();
@@ -68,12 +68,12 @@ async function index(lookahead: number, o: Opts = {}) {
     return { out, entry, calls: calls.n };
 }
 
-afterEach(() => { setParagraphChunks(false); vi.unstubAllGlobals(); });
+afterEach(() => { INDEX_EXP.paraChunks = null; vi.unstubAllGlobals(); });
 
 describe('packTogether', () => {
     for (const paragraphs of [false, true]) {
         it(`gives each file exactly what packChunks gives it alone (paragraphs ${paragraphs})`, async () => {
-            setParagraphChunks(paragraphs);
+            INDEX_EXP.paraChunks = paragraphs ? null : false;
             const chunked = Object.entries(corpus(80)).map(([p, body]) => new MarkdownChunker().chunkContent(body, p));
             let alone = 0, together = 0;
             const want = [];

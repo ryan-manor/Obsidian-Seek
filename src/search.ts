@@ -27,7 +27,6 @@ import { ACTIVE_MODEL_SPEC, activeModelSpec } from './model-registry';
 import { embedInput, type CountTokens, type TokenBudgetResult } from './token-budget';
 import { packChunks } from './small-note';
 import { packTogether, LOOKAHEAD_FILES, LOOKAHEAD_BYTES, LOOKAHEAD_READ_MS } from './pack-lookahead';
-import { setParagraphChunks } from './para-chunks';
 import { childParts, type ChildIndex, type ChildSpec, type DenseExp } from './dense-exp';
 import { binaryCandidates, concatPacked, signBitsFromInt8 } from './binary';
 import { selectTopNIndices, topNOfScores } from './select';
@@ -277,7 +276,6 @@ export class SearchOrchestrator {
         this.taskCtx = taskCtx;
         this.coord = new IndexCoordinator(indexDir, settings);
         this.binaryWorker = new BinaryScorerWorker();
-        setParagraphChunks(settings.paragraphChunks);
         this.hiddenDoc?.addEventListener('visibilitychange', this.onHiddenChange);
     }
 
@@ -290,13 +288,6 @@ export class SearchOrchestrator {
     // Files prepared together by an index pass (pack-lookahead.ts); 1 = one at a time.
     // A field so a test can compare the two.
     private lookaheadFiles = LOOKAHEAD_FILES;
-
-    // paragraphChunks changed. Under the write mutex, so a running pass finishes (and stamps itself)
-    // with the chunking it started with. The stored index then no longer matches pluginIdentity(); the
-    // caller runs the identity gate.
-    applyChunkingSetting(): Promise<void> {
-        return this.coord.runExclusive(async () => setParagraphChunks(this.settings.paragraphChunks));
-    }
 
     // Called from onunload: releases the scorer's Worker and stops any in-flight reindex.
     dispose(): void {

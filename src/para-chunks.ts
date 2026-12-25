@@ -1,6 +1,6 @@
-// Paragraph passages: the `paragraphChunks` setting.
+// Paragraph passages. Always on, with no setting.
 //
-// A long section's single vector averages several topics. With the setting on, every chunk over `over` tokens
+// A long section's single vector averages several topics. So every chunk over `over` tokens
 // is replaced by passages of whole paragraphs. A passage is an ordinary chunk: same title, its own id,
 // vector, BM25 document and result row.
 //
@@ -12,8 +12,8 @@
 //     token-budget.ts does it,
 //   - passages do not overlap. Text repeats only where enforceTokenBudget's seam overlap put it.
 //
-// Any change to what comes out needs a new PROFILE tag. It is part of the index identity, so it forces a
-// rebuild only for users who have the setting on, where CHUNKER_VERSION would force everybody.
+// Any change to what comes out needs a new PROFILE tag. It is part of the index identity, so it
+// forces a rebuild.
 
 import type { Chunk } from './types';
 import { parseAtoms } from './atoms';
@@ -27,14 +27,8 @@ export interface PassageSpec { min: number; max: number; over: number }
 export const PARAGRAPH_PASSAGES: PassageSpec = { min: 96, max: 256, over: 192 };
 const PROFILE = `para1:${PARAGRAPH_PASSAGES.min}/${PARAGRAPH_PASSAGES.max}/${PARAGRAPH_PASSAGES.over}`;
 
-// Not read from settings at each use: the chunker and pluginIdentity() must agree for a whole index pass,
-// and a toggle can land in the middle of one. The orchestrator sets this at construction and then only
-// under its write mutex (applyChunkingSetting).
-let enabled = false;
-export function setParagraphChunks(on: boolean): void { enabled = on; }
-export function activePassageSpec(): PassageSpec | null { return enabled ? PARAGRAPH_PASSAGES : null; }
-// The index-identity tag. undefined = default chunking, so an index without the field still matches.
-export function chunkingProfile(): string | undefined { return enabled ? PROFILE : undefined; }
+// The index-identity tag. An index without it was built with whole sections and does not match.
+export function chunkingProfile(): string { return PROFILE; }
 
 // The passages of one chunk, or [] when it stays whole. `tokens` is the exact count of embedInput(c).
 export async function splitPassages(c: Chunk, tokens: number, countTokens: CountTokens, spec: PassageSpec): Promise<Chunk[]> {

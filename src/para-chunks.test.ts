@@ -1,12 +1,11 @@
-// Paragraph passages (the paragraphChunks setting). The counter is one token per word,
+// Paragraph passages. The counter is one token per word,
 // so sizes below read as word counts; the title "T" costs 1.
 import { afterEach, describe, it, expect } from 'vitest';
 import type { Chunk } from './types';
-import { DEFAULT_SETTINGS } from './types';
 import { parseAtoms } from './atoms';
 import { chunkIdFor } from './chunker';
 import { INDEX_EXP } from './dense-exp';
-import { activePassageSpec, chunkingProfile, PARAGRAPH_PASSAGES, paragraphPass, setParagraphChunks, splitPassages } from './para-chunks';
+import { chunkingProfile, PARAGRAPH_PASSAGES, paragraphPass, splitPassages } from './para-chunks';
 import { packChunks } from './small-note';
 import { embedInput, enforceTokenBudget, type CountTokens } from './token-budget';
 
@@ -24,7 +23,7 @@ const split = async (content: string): Promise<string[]> => {
     return (await splitPassages(c, n, count, SPEC)).map(p => p.content);
 };
 
-afterEach(() => { setParagraphChunks(false); INDEX_EXP.paraChunks = null; });
+afterEach(() => { INDEX_EXP.paraChunks = null; });
 
 describe('splitPassages: boundaries', () => {
     it('a chunk at `over` tokens stays whole, one more token splits it', async () => {
@@ -110,23 +109,17 @@ describe('paragraphPass', () => {
     });
 });
 
-describe('the setting', () => {
-    it('ships on; with it off, packChunks output and the identity tag are the earlier ones', async () => {
-        expect(DEFAULT_SETTINGS.paragraphChunks).toBe(true);
-        setParagraphChunks(false);
-        expect([activePassageSpec(), chunkingProfile()]).toEqual([null, undefined]);
+describe('packChunks', () => {
+    it('always emits passages; the eval knob changes the sizes or turns them off', async () => {
         const chunks = [chunk(paras(100, 100, 100).join('\n\n'))];
-        expect(await packChunks(chunks, count)).toEqual(await enforceTokenBudget(chunks, count));
-    });
-    it('on, packChunks emits passages; the eval knob overrides the sizes', async () => {
-        const chunks = [chunk(paras(100, 100, 100).join('\n\n'))];
-        setParagraphChunks(true);
         expect((await packChunks(chunks, count)).chunks).toHaveLength(3);
         INDEX_EXP.paraChunks = { min: 150, max: 256, over: 192 };
         expect((await packChunks(chunks, count)).chunks).toHaveLength(2);
+        INDEX_EXP.paraChunks = false;
+        expect(await packChunks(chunks, count)).toEqual(await enforceTokenBudget(chunks, count));
     });
-    it('the tag names the sizes, so changing them is a rebuild for those who have it on', () => {
-        setParagraphChunks(true);
+    // 2.0 indexes carry this tag: changing it reindexes everybody.
+    it('the identity tag names the sizes', () => {
         expect(chunkingProfile()).toBe('para1:96/256/192');
     });
 });

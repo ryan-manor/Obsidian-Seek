@@ -941,16 +941,6 @@ export default class SeekPlugin extends Plugin implements FlushHost, PollHost {
         return prefix ? prefix + encodeURI(BUILD_MODEL_DIR.replace(/^\/+|\/+$/g, '')) : null;
     }
 
-    // Settings: Paragraph passages. Marks the index stale through the ordinary identity gate.
-    // With the sidecar off that gate does not run, so show the notice here.
-    async onChunkingSettingChanged(): Promise<void> {
-        await this.saveSettings();
-        await this.orchestrator.applyChunkingSetting();
-        if (await this.enforceIndexIdentity() || this.settings.sidecarEnabled) return;
-        const meta = await this.store.getMeta().catch(() => null);
-        if (meta?.lastIndexedAt && !identityMatches(identityFromMeta(meta), pluginIdentity())) new Notice(INDEX_STALE_MSG, 0);
-    }
-
     async enforceIndexIdentity(): Promise<boolean> {
         // Sidecar off: only the warn-only check runs (warnOnModelIndexDrift).
         if (!this.settings.sidecarEnabled) return false;

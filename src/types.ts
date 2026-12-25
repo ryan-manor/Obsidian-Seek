@@ -202,12 +202,6 @@ export interface SeekSettings {
     // must gate on it.
     indexBases: boolean;
 
-    // Split sections over 192 tokens into 96-256 token passages (para-chunks.ts), each its own
-    // vector, BM25 document and result. Off = one chunk per section up to 512 tokens. Part of
-    // the index identity (identity.ts `chunking`), so a toggle marks the index stale until a
-    // full reindex, on every device that reads this data.json (each picks it up at plugin load).
-    paragraphChunks: boolean;
-
     // Score line per result in the search modal (Matching %, recency, title boost). Hidden, and
     // the toggle disabled, until the vault has MATCH_STRENGTH_MIN_NOTES notes and a full pass
     // has produced dense background stats. Applies when the modal next opens.
@@ -290,7 +284,6 @@ export const DEFAULT_SETTINGS: SeekSettings = {
     bm25Coverage: true,
     honorIgnoredFolders: true,
     indexBases: true,
-    paragraphChunks: true,
     showScores: false,
     verboseTrace: false,
     redactReport: true,
@@ -345,6 +338,8 @@ export function migrateSettings(raw: Partial<SeekSettings>): Partial<SeekSetting
     if (fromRev < 11) delete (raw as { specificityBoost?: number }).specificityBoost;
     // Same for advPreviews, a removed toggle: previews by meaning are always on.
     delete (raw as { advPreviews?: boolean }).advPreviews;
+    // Same for paragraphChunks: long sections are always split into passages.
+    delete (raw as { paragraphChunks?: boolean }).paragraphChunks;
     // Rev 12: title boost stages moved, Default 0.5 -> 0.25 and High 0.8 -> 0.5. The settings
     // tab only writes stage values, so map each old one to the new; anything else is hand-tuned.
     if (fromRev < 12) {

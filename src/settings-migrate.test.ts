@@ -420,3 +420,11 @@ describe('migrateSettings — rev 15 search strategy', () => {
         }
     });
 });
+
+describe('migrateSettings — removed toggles', () => {
+    it('drops a saved paragraphChunks, whatever its value', () => {
+        const raw = { settingsRev: 15, paragraphChunks: false } as Partial<SeekSettings>;
+        migrateSettings(raw);
+        expect('paragraphChunks' in raw).toBe(false);
+    });
+});

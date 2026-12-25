@@ -6,7 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import { pluginIdentity, deltaMustWait, identityMatches, identityFromMeta, shouldStampLiveIdentity, identityHealEligibility, carriedModelFields, type IndexIdentity } from './identity';
 import type { MetaConfig } from './index-store';
-import { setParagraphChunks } from './para-chunks';
+import { chunkingProfile } from './para-chunks';
 import { DB_VERSION } from './index-store';
 import { ACTIVE_MODEL_SPEC } from './model-registry';
 import { LEGACY_ENGLISH_MODEL_ID } from './embedder';
@@ -26,6 +26,7 @@ describe('pluginIdentity', () => {
             modelId: MODEL_ID,
             revision: INDEX_REVISION,
             dim: EMBEDDING_DIM,
+            chunking: chunkingProfile(),
         });
         // The stamp is the content id, so moving the pinned commit does not force a reindex.
         expect(INDEX_REVISION).toBe(ACTIVE_MODEL_SPEC.weightsId);
@@ -78,13 +79,14 @@ describe('identityMatches (local dense-index gate)', () => {
 });
 
 describe('expectationFor (cross-device sidecar slice)', () => {
-    it('slices the four cross-device fields from an identity', () => {
+    it('slices the five cross-device fields from an identity', () => {
         const id = pluginIdentity();
         expect(expectationFor(id)).toEqual({
             modelId: id.modelId,
             revision: id.revision,
             chunkerVersion: id.chunkerVersion,
             dim: id.dim,
+            chunking: id.chunking,
         });
     });
 
@@ -100,6 +102,7 @@ describe('expectationFor (cross-device sidecar slice)', () => {
             revision: id.revision,
             chunkerVersion: id.chunkerVersion,
             dim: id.dim,
+            chunking: id.chunking,
             deviceId: 'devA',
             lastFullReindex: null,
         };
@@ -114,6 +117,7 @@ describe('expectationFor (cross-device sidecar slice)', () => {
             revision: id.revision,
             chunkerVersion: id.chunkerVersion - 1,
             dim: id.dim,
+            chunking: id.chunking,
             deviceId: 'devB',
             lastFullReindex: null,
         };
@@ -127,6 +131,7 @@ describe('identityFromMeta (stored index → identity, for the local gate)', () 
     it('a meta stamped at the current build matches pluginIdentity', () => {
         const meta = {
             embeddingDim: cur.dim,
+            chunking: cur.chunking,
             lastIndexedAt: '2026-06-20T00:00:00Z',
             schemaVersion: DB_VERSION,
             modelId: cur.modelId,
@@ -154,6 +159,7 @@ describe('identityFromMeta (stored index → identity, for the local gate)', () 
     it('an index one chunker version behind mismatches (the orphan-pileup case)', () => {
         const meta = {
             embeddingDim: cur.dim,
+            chunking: cur.chunking,
             lastIndexedAt: '2026-06-19T00:00:00Z',
             schemaVersion: DB_VERSION,
             modelId: cur.modelId,
@@ -167,6 +173,7 @@ describe('identityFromMeta (stored index → identity, for the local gate)', () 
     it('a same-repo revision change mismatches even though modelId is unchanged', () => {
         const meta = {
             embeddingDim: cur.dim,
+            chunking: cur.chunking,
             lastIndexedAt: '2026-06-19T00:00:00Z',
             schemaVersion: DB_VERSION,
             modelId: cur.modelId,
@@ -205,6 +212,7 @@ describe('shouldStampLiveIdentity (cold-build stamp gate)', () => {
         // the very next identity poll is satisfied → no heal.
         const stamped = {
             embeddingDim: cur.dim,
+            chunking: cur.chunking,
             lastIndexedAt: '2026-06-21T00:00:00Z',
             schemaVersion: DB_VERSION,
             modelId: cur.modelId,
@@ -234,6 +242,7 @@ describe('identityHealEligibility (in-place heal gate)', () => {
     const cur = pluginIdentity();
     const base = {
         embeddingDim: cur.dim,
+        chunking: cur.chunking,
         lastIndexedAt: '2026-06-21T00:00:00Z',
         schemaVersion: DB_VERSION,
     };
@@ -241,7 +250,7 @@ describe('identityHealEligibility (in-place heal gate)', () => {
     it('UNSTAMPED but current model+dim (the cold-build bug artifact) → eligible', () => {
         // The exact BEIR shape: modelId stamped, chunkerVersion/revision absent.
         const beir = { ...base, modelId: cur.modelId } as MetaConfig;
-        expect(identityHealEligibility(beir, { modelId: cur.modelId, dim: cur.dim })).toBe('eligible');
+        expect(identityHealEligibility(beir, { modelId: cur.modelId, dim: cur.dim, chunking: cur.chunking })).toBe('eligible');
         // Weights with a content id (the shipped model): no revision recorded = unknown weights.
         expect(identityHealEligibility(beir)).toBe('stale');
         expect(identityHealEligibility({ ...beir, revision: cur.revision })).toBe('eligible');
@@ -273,8 +282,8 @@ describe('identityHealEligibility (in-place heal gate)', () => {
 
     it('honours an injected live identity (so the gate tracks future model/dim ships)', () => {
         const idx = { ...base, modelId: 'next-gen-model' } as MetaConfig;
-        expect(identityHealEligibility(idx, { modelId: 'next-gen-model', dim: cur.dim })).toBe('eligible');
-        expect(identityHealEligibility(idx, { modelId: cur.modelId, dim: cur.dim })).toBe('stale');
+        expect(identityHealEligibility(idx, { modelId: 'next-gen-model', dim: cur.dim, chunking: cur.chunking })).toBe('eligible');
+        expect(identityHealEligibility(idx, { modelId: cur.modelId, dim: cur.dim, chunking: cur.chunking })).toBe('stale');
     });
 });
 
@@ -300,7 +309,7 @@ describe('peerHealPending (calm "syncing" banner gate)', () => {
     const expect_ = expectationFor();
     const current = (deviceId: string): SidecarMeta => ({
         format: SIDECAR_FORMAT, modelId: expect_.modelId, revision: expect_.revision,
-        chunkerVersion: expect_.chunkerVersion, dim: expect_.dim, deviceId, lastFullReindex: null,
+        chunkerVersion: expect_.chunkerVersion, dim: expect_.dim, chunking: expect_.chunking, deviceId, lastFullReindex: null,
     });
 
     it('a peer at a DIFFERENT model/dim is not a heal in flight (the softlock)', () => {
@@ -328,7 +337,7 @@ describe('a weight change on the same model', () => {
     const cur = pluginIdentity();
     const old = { ...cur, revision: null };
     const next = { ...cur, revision: 'w1-new' };
-    const stored = { modelId: cur.modelId, embeddingDim: cur.dim, chunkerVersion: cur.chunkerVersion, revision: null, lastIndexedAt: 'x', schemaVersion: DB_VERSION } as MetaConfig;
+    const stored = { modelId: cur.modelId, embeddingDim: cur.dim, chunkerVersion: cur.chunkerVersion, chunking: cur.chunking, revision: null, lastIndexedAt: 'x', schemaVersion: DB_VERSION } as MetaConfig;
 
     it('is a local identity mismatch, and not one the in-place heal may stamp over', () => {
         expect(identityMatches(identityFromMeta(stored), old)).toBe(true);
@@ -364,34 +373,25 @@ describe('a weight change on the same model', () => {
     });
 });
 
-describe('the paragraphChunks setting is part of the identity', () => {
+describe('paragraph passages are part of the identity', () => {
     const stamp = (id: IndexIdentity): MetaConfig => ({ modelId: id.modelId, embeddingDim: id.dim, chunkerVersion: id.chunkerVersion, chunking: id.chunking, revision: id.revision, lastIndexedAt: 'x', schemaVersion: DB_VERSION });
-    const off = pluginIdentity();
-    setParagraphChunks(true);
     const on = pluginIdentity(), onSidecar = expectationFor();
-    setParagraphChunks(false);
+    const off: IndexIdentity = { ...on, chunking: undefined };   // an index of whole sections
+    const { chunking: _, ...offSidecar } = onSidecar;
 
-    it('off is exactly the old identity: same fields, nobody reindexes', () => {
-        expect(off.chunking).toBeUndefined();
-        expect('chunking' in expectationFor()).toBe(false);
-        const { chunking: _, ...before } = stamp(off);                         // a meta from an older build
-        expect(identityMatches(identityFromMeta(before), pluginIdentity())).toBe(true);
-    });
-    it('a toggle in either direction mismatches, holds deltas back and is not healed in place', () => {
+    it('an index of whole sections mismatches, holds deltas back and is not healed in place', () => {
         expect(on.chunkerVersion).toBe(off.chunkerVersion);
         expect(identityMatches(identityFromMeta(stamp(off)), on)).toBe(false);
-        expect(identityMatches(identityFromMeta(stamp(on)), off)).toBe(false);
+        expect(identityMatches(identityFromMeta(stamp(on)), on)).toBe(true);
         const live = (id: IndexIdentity) => ({ modelId: id.modelId, revision: id.revision, chunking: id.chunking, hasContentId: false });
         expect(deltaMustWait(stamp(off), live(on), false)).toBe(true);
-        expect(deltaMustWait(stamp(on), live(off), false)).toBe(true);
         expect(deltaMustWait(stamp(on), live(on), false)).toBe(false);
         const cut = { modelId: off.modelId, embeddingDim: off.dim } as MetaConfig;
         expect(identityHealEligibility(cut, { modelId: off.modelId, dim: off.dim, chunking: on.chunking })).toBe('stale');
     });
-    it('sidecars hydrate only between devices with the same setting', () => {
+    it('a sidecar of whole sections is refused', () => {
         const peer = (e: object) => ({ ...e, format: SIDECAR_FORMAT, deviceId: 'peer', lastFullReindex: null }) as SidecarMeta;
-        expect(metaAccepts(peer(onSidecar), expectationFor())).toBe(false);
-        expect(metaAccepts(peer(expectationFor()), onSidecar)).toBe(false);
+        expect(metaAccepts(peer(offSidecar), onSidecar)).toBe(false);
         expect(metaAccepts(peer(onSidecar), onSidecar)).toBe(true);
     });
 });

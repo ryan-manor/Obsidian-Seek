@@ -5,6 +5,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Scenario } from './scenario';
 import { EMBEDDING_DIM } from '../embedder';
+import { INDEX_EXP } from '../dense-exp';
 import { identityFromMeta, identityMatches, pluginIdentity } from '../identity';
 
 describe('Tier-2 scenario harness', () => {
@@ -231,21 +232,18 @@ describe('Tier-2 scenario harness', () => {
         expect((await s.orch.search('marine biology', 5)).results[0]?.note_path).toBe('note.md');
     });
 
-    // ── Scenario 5c — toggling paragraph passages ───────────────────────────
-    it('the paragraphChunks toggle makes the index stale, holds edits, and a reindex applies it', async () => {
+    // ── Scenario 5c — an index built without paragraph passages ────────────
+    it('an index of whole sections is stale, holds edits, and a reindex splits them', async () => {
         const s = await boot();
-        s.settings.paragraphChunks = false;   // ships on; start from off to cover both directions
-        await s.orch.applyChunkingSetting();
+        INDEX_EXP.paraChunks = false;
         const para = (w: string): string => Array.from({ length: 110 }, (_, i) => `${w}${i}`).join(' ');
         s.vault.write('long.md', ['alpha', 'beta', 'gamma'].map(para).join('\n\n'), 1000);
         (s.embedder as unknown as { modelId: string }).modelId = pluginIdentity().modelId;   // the fake's own id never matches
         await s.coldStart();
         const stale = async (): Promise<boolean> => !identityMatches(identityFromMeta(await s.store.getMeta()), pluginIdentity());
+        INDEX_EXP.paraChunks = null;
         expect((await s.store.count()).chunks).toBe(1);
-        expect(await stale()).toBe(false);
-
-        s.settings.paragraphChunks = true;
-        await s.orch.applyChunkingSetting();
+        await s.store.setMeta({ ...await s.store.getMeta(), chunking: undefined });   // as such a build stamped it
         expect(await stale()).toBe(true);
         const spy = vi.spyOn(s.embedder, 'embedBatch');
         await s.edit('long.md', ['alpha', 'beta', 'delta'].map(para).join('\n\n'), 2000);
@@ -259,10 +257,6 @@ describe('Tier-2 scenario harness', () => {
         await s.edit('long.md', ['alpha', 'beta', 'epsilon'].map(para).join('\n\n'), 3000);
         expect(spy.mock.calls.flatMap(c => c[0])).toHaveLength(1);
         expect(await stale()).toBe(false);
-
-        s.settings.paragraphChunks = false;
-        await s.orch.applyChunkingSetting();
-        expect(await stale()).toBe(true);
     });
 
     // ── Scenario 6 — synonyms v2: piped-link mining end to end ──────────────
