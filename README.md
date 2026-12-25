@@ -34,7 +34,7 @@ Seek embeds your notes with a local embedding model and fuses those semantic sco
 
 Seek runs the embedding model locally, but it has to download the model and its runtime **once per device**, the first time you index a vault:
 
-- **Model weights** are fetched from **Hugging Face** (`huggingface.co`) — the IBM Granite multilingual embedding model (~100 MB, quantized).
+- **Model weights** are fetched from **Hugging Face** (`huggingface.co`) — [Seek's int4 build](https://huggingface.co/tooape/jina-embeddings-v5-text-nano-retrieval-seek-GBQ4-ONNX) of Jina AI's jina-embeddings-v5-text-nano-retrieval (~150 MB).
 - **The transformers.js runtime** (the library that runs the model) is loaded from the **jsDelivr CDN** (`cdn.jsdelivr.net`).
 
 These downloads happen only when the assets are not already cached. They are cached on-device afterward, so there are no repeat downloads, and Seek works fully offline once the model is in place. Only these model assets are ever fetched. No note content, query text, or usage data is transmitted.
@@ -52,5 +52,5 @@ Seek is released under the MIT License (see [`LICENSE`](./LICENSE)).
 It builds on:
 
 - [transformers.js](https://github.com/huggingface/transformers.js) (Apache-2.0) — on-device model inference.
-- [IBM Granite embedding models](https://huggingface.co/ibm-granite) (Apache-2.0) — the embedding model.
+- [jina-embeddings-v5-text-nano-retrieval](https://huggingface.co/jinaai/jina-embeddings-v5-text-nano-retrieval) by Jina AI ([CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)) — the embedding model. [Seek's version](https://huggingface.co/tooape/jina-embeddings-v5-text-nano-retrieval-seek-GBQ4-ONNX) is modified: further trained and quantized to int4. These weights are for non-commercial use only and are not covered by Seek's MIT license. Paper: [arXiv:2602.15547](https://arxiv.org/abs/2602.15547).
 - [MiniSearch](https://github.com/lucaong/minisearch) (MIT) — lexical (BM25) search.

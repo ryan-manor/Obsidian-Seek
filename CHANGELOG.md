@@ -2,6 +2,46 @@
 
 All notable changes to Seek are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## 2.0.0
+
+Seek 2.0 has a new embedding model, and still finds your notes when a device can't run it.
+
+**This update downloads a new model (about 150 MB per device) and needs a one-time reindex!**
+
+- Search is keyword-only until the reindex finishes.
+- The download starts the first time Seek needs the model (a search, an index or an edited note on desktop), also on mobile data. To do it ahead of time on Wi-Fi, use Settings > Embedding model > Download now.
+- If you use Seek on several devices, reindex on one desktop and the others pick up its index through your vault sync.
+- If you use Seek in several vaults on one device, update all of them. A vault on 1.3 and a vault on 2.0 delete each other's downloaded model.
+- The old model is deleted by itself once the new one has loaded, so a device briefly needs room for both.
+- The new model's weights are licensed for non-commercial use only (CC BY-NC 4.0). Seek's own code is still MIT.
+
+### Added
+- New embedding model, based on jina-embeddings-v5-text-nano-retrieval by Jina AI. It replaces IBM Granite.
+- Fallbacks when the GPU can't be used: Seek runs the model on the CPU, and if that fails too, search keeps working with keywords only. A banner says so and offers a retry. Indexing on the CPU is slow, so a phone that can't use its GPU waits for you to start the first index.
+- Weak results are hidden, so a search with no good match says so instead of filling the list.
+- When no keyword matches, the preview shows the sentence closest in meaning to your query.
+- Paragraph passages: long sections are also matched paragraph by paragraph. You can turn this off in settings.
+- On iPhone, search uses Obsidian's native search bar, with filters and suggestions as chips you can tap.
+- A paused reindex survives a restart, and another device can take it over.
+- `seek:search` prints the line range and heading of each result.
+
+### Changed
+- Repeating a filter now narrows the search: `tag:a tag:b` finds notes with both tags, where it used to find notes with either.
+- Matching % no longer changes with your search strategy or recency settings.
+- Search strategy is now a choice between Default and Keyword weighted.
+- Results open at the top of the note unless the match is clearly further down.
+- Pausing a reindex takes effect right away, even in the middle of a long note.
+- On Android, Seek uses the GPU only with WebView 144 or newer, and the CPU otherwise.
+- One GPU crash no longer moves a device to the CPU. It takes two in a row.
+
+### Fixed
+- Inserting a link puts it in the note you opened search from, and keeps the section heading.
+- A failed model download is retried by itself when you are back online.
+- Better ranking for half-typed words, compound words and Base files.
+- Notes with ids like `FY27` are also found by their parts, `fy` or `27`.
+- Moved notes keep their place in the index on your other devices.
+- Seek no longer gets stuck on a false "syncing" banner with a blank search after an update.
+
 ## 1.3.1
 
 ### Fixed
