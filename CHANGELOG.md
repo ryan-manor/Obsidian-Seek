@@ -20,7 +20,7 @@ Seek 2.0 has a new embedding model.
 - Fallbacks when the GPU can't be used: Seek runs the model on the CPU, and if that fails too, search keeps working with keywords only. A banner says so and offers a retry. Indexing on the CPU is slow, so a phone that can't use its GPU waits for you to start the first index.
 - Weak results are hidden, so a search with no good match says so instead of filling the list.
 - When no keyword matches, the preview shows the sentence closest in meaning to your query.
-- Paragraph passages: long sections are also matched paragraph by paragraph. You can turn this off in settings.
+- Paragraph passages: long sections are also matched paragraph by paragraph.
 - On iPhone, search uses Obsidian's native search bar, with filters and suggestions as chips you can tap.
 - A paused reindex survives a restart, and another device can take it over.
 - `seek:search` prints the line range and heading of each result.
