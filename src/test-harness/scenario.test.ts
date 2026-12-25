@@ -4,6 +4,8 @@
 // scenario.ts and [[Seek Testing Strategy]].
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Scenario } from './scenario';
+import { EMBEDDING_DIM } from '../embedder';
+import { identityFromMeta, identityMatches, pluginIdentity } from '../identity';
 
 describe('Tier-2 scenario harness', () => {
     let active: Scenario | null = null;
@@ -102,6 +104,38 @@ describe('Tier-2 scenario harness', () => {
         expect(results[0].note_path).toBe('pixel.md');
     });
 
+    // A broken dense arm must degrade to lexical, never blank the results. The
+    // 2026-12-01 Jina/Granite build mix-up: the live model emitted 384-d against
+    // a 768-d index, search() early-returned [], and a plain keyword query showed
+    // "No notes match". Same for a non-finite query vector.
+    it('a query-dim mismatch degrades to lexical-only results instead of none', async () => {
+        const s = await boot();
+        s.vault.write('pixel.md', 'the verge reviews the new google pixel phone camera', 1000);
+        s.vault.write('music.md', 'imogene heap concert setlist and tour dates', 1000);
+        await s.coldStart();
+
+        // The live model now emits a different dim than the index was packed at.
+        (s.embedder as unknown as { embed: unknown }).embed =
+            async () => ({ vector: new Float32Array(EMBEDDING_DIM / 2).fill(0.01), iframeLatencyMs: 0 });
+        const { results } = await s.orch.search('pixel camera', 5);
+        expect(results.length).toBeGreaterThan(0);
+        expect(results[0].note_path).toBe('pixel.md');
+    });
+
+    it('a non-finite query vector degrades to lexical-only results instead of none', async () => {
+        const s = await boot();
+        s.vault.write('pixel.md', 'the verge reviews the new google pixel phone camera', 1000);
+        s.vault.write('music.md', 'imogene heap concert setlist and tour dates', 1000);
+        await s.coldStart();
+
+        (s.embedder as unknown as { embed: unknown }).embed =
+            async () => ({ vector: new Float32Array(EMBEDDING_DIM).fill(NaN), iframeLatencyMs: 0 });
+        const { results } = await s.orch.search('concert setlist', 5);
+        expect(results.length).toBeGreaterThan(0);
+        expect(results[0].note_path).toBe('music.md');
+        for (const r of results) expect(Number.isFinite(r.score)).toBe(true);
+    });
+
     // ── Scenario 4 — a read failure mid-pass skips one file, not the batch ───
     // The carryover NotFoundError family: a file vanishes BETWEEN the directory
     // listing and its read. embedAndCommitFiles must skip just that file
@@ -174,6 +208,63 @@ describe('Tier-2 scenario harness', () => {
         expect(paths.has('keep.md')).toBe(true);
     });
 
+    // ── Scenario 5b — new weights under an unchanged repo name ───────────────
+    // Only meta.revision tells the stored vectors from what the model produces now. A
+    // delta must hold the edit back (the old version stays searchable) instead of
+    // writing the new weights' vectors into the old index; the full reindex restamps.
+    it('an index built on other weights takes no delta embeds until a full reindex', async () => {
+        const s = await boot();
+        s.vault.write('note.md', 'original content about astronomy', 1000);
+        await s.coldStart();
+        const meta = await s.store.getMeta();
+        await s.store.setMeta({ ...meta, revision: 'w1-previous-weights' });
+
+        const spy = vi.spyOn(s.embedder, 'embedBatch');
+        await s.edit('note.md', 'rewritten content about marine biology', 2000);
+        expect(spy).not.toHaveBeenCalled();
+        expect((await s.store.getMeta()).revision).toBe('w1-previous-weights');
+        expect((await s.orch.search('astronomy', 5)).results[0]?.note_path).toBe('note.md');
+
+        await s.coldStart();
+        expect(spy).toHaveBeenCalled();
+        expect((await s.store.getMeta()).revision).toBe(meta.revision);
+        expect((await s.orch.search('marine biology', 5)).results[0]?.note_path).toBe('note.md');
+    });
+
+    // ── Scenario 5c — toggling paragraph passages ───────────────────────────
+    it('the paragraphChunks toggle makes the index stale, holds edits, and a reindex applies it', async () => {
+        const s = await boot();
+        s.settings.paragraphChunks = false;   // ships on; start from off to cover both directions
+        await s.orch.applyChunkingSetting();
+        const para = (w: string): string => Array.from({ length: 110 }, (_, i) => `${w}${i}`).join(' ');
+        s.vault.write('long.md', ['alpha', 'beta', 'gamma'].map(para).join('\n\n'), 1000);
+        (s.embedder as unknown as { modelId: string }).modelId = pluginIdentity().modelId;   // the fake's own id never matches
+        await s.coldStart();
+        const stale = async (): Promise<boolean> => !identityMatches(identityFromMeta(await s.store.getMeta()), pluginIdentity());
+        expect((await s.store.count()).chunks).toBe(1);
+        expect(await stale()).toBe(false);
+
+        s.settings.paragraphChunks = true;
+        await s.orch.applyChunkingSetting();
+        expect(await stale()).toBe(true);
+        const spy = vi.spyOn(s.embedder, 'embedBatch');
+        await s.edit('long.md', ['alpha', 'beta', 'delta'].map(para).join('\n\n'), 2000);
+        expect(spy).not.toHaveBeenCalled();
+
+        await s.coldStart();
+        expect(await stale()).toBe(false);
+        expect((await s.store.count()).chunks).toBe(3);
+        // An ordinary edit re-embeds the one passage that changed and keeps the stamp.
+        spy.mockClear();
+        await s.edit('long.md', ['alpha', 'beta', 'epsilon'].map(para).join('\n\n'), 3000);
+        expect(spy.mock.calls.flatMap(c => c[0])).toHaveLength(1);
+        expect(await stale()).toBe(false);
+
+        s.settings.paragraphChunks = false;
+        await s.orch.applyChunkingSetting();
+        expect(await stale()).toBe(true);
+    });
+
     // ── Scenario 6 — synonyms v2: piped-link mining end to end ──────────────
     // The full T2 loop composed through the real pipeline: cold build →
     // ensureBm25 mines metadataCache (the fake getFileCache) → matchPhrases
@@ -216,6 +307,36 @@ describe('Tier-2 scenario harness', () => {
         await s.edit('notes.md', 'see Query Understanding twice, no links here', 2000);
         const on2 = await s.orch.search(q, 10, undefined, { synonymsV2: true });
         expect(on2.entry.phraseMatesFired).toBe(0);
+    });
+    // ── Adv previews — display only, and never in the way of a search ────────
+    it('adv previews: weak keyword matches get the table\'s sentence; late or broken keeps keywords', async () => {
+        const s = await boot();
+        s.vault.write('a.md', 'Opening line about nothing. We talked for ages about budgets. The tall crane stood fishing.', 1000);
+        s.vault.write('b.md', 'filler note about gardening', 1000);
+        await s.coldStart();
+        const e = s.embedder as unknown as { tableScores?: (r: { docs: number[][][] }) => Promise<number[][] | null> };
+        const run = async () => {
+            const { results, entry } = await s.orch.search('wading heron bird', 10);
+            return { order: results.map(r => r.note_path), snippet: results.find(r => r.note_path === 'a.md')?.snippet, adv: entry.advPreviews };
+        };
+        const last = async (r: { docs: number[][][] }) => r.docs.map(d => d.map((_, i) => (i === d.length - 1 ? 0.9 : 0.1)));
+
+        e.tableScores = undefined;
+        const off = await run();
+        expect(off.snippet).toMatch(/^Opening line/);
+
+        e.tableScores = last;
+        const on = await run();
+        expect(on.snippet).toBe('…The tall crane stood fishing.');
+        expect(on.order).toEqual(off.order);
+        expect(on.adv).toMatchObject({ asked: 1, picked: 1 });
+
+        for (const bad of [async () => null, async () => { throw new Error('gone'); }, () => new Promise<null>(() => {}), undefined]) {
+            e.tableScores = bad;
+            const r = await run();
+            expect(r.snippet).toBe(off.snippet);
+            expect(r.adv).toMatchObject({ asked: 1, picked: 0 });
+        }
     });
     // ── Scenario 7 — BM25F knobs are query-time only ─────────────────────────
     // A weight change (the seek:search per-query override) must reach

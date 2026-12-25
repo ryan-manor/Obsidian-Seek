@@ -1,0 +1,722 @@
+{
+  "_comment": "TS<->Python seekTokenize parity cases. Generated from src/tokenize.ts (UPDATE_TOKENIZE_PARITY=1 npx vitest run src/tokenize.test.ts); checked by SeekEval harness/seek_tokenize.py --parity. Latin-only: CJK parity depends on matching ICU majors and is covered separately.",
+  "cases": [
+    {
+      "text": "FY27",
+      "derived": [
+        "FY27",
+        "FY",
+        "27"
+      ],
+      "canonical": [
+        "FY27"
+      ]
+    },
+    {
+      "text": "FY27 SDC Planning",
+      "derived": [
+        "FY27",
+        "FY",
+        "27",
+        "SDC",
+        "Planning"
+      ],
+      "canonical": [
+        "FY27",
+        "SDC",
+        "Planning"
+      ]
+    },
+    {
+      "text": "ckg4",
+      "derived": [
+        "ckg4",
+        "ckg"
+      ],
+      "canonical": [
+        "ckg4"
+      ]
+    },
+    {
+      "text": "CKG4 rollout",
+      "derived": [
+        "CKG4",
+        "CKG",
+        "rollout"
+      ],
+      "canonical": [
+        "CKG4",
+        "rollout"
+      ]
+    },
+    {
+      "text": "gpt4o",
+      "derived": [
+        "gpt4o",
+        "gpt",
+        "4o"
+      ],
+      "canonical": [
+        "gpt4o"
+      ]
+    },
+    {
+      "text": "GPT4",
+      "derived": [
+        "GPT4",
+        "GPT"
+      ],
+      "canonical": [
+        "GPT4"
+      ]
+    },
+    {
+      "text": "gpt4 vs GPT-4",
+      "derived": [
+        "gpt4",
+        "gpt",
+        "vs",
+        "GPT",
+        "4",
+        "GPT4"
+      ],
+      "canonical": [
+        "gpt4",
+        "vs",
+        "GPT",
+        "4"
+      ]
+    },
+    {
+      "text": "W35, 2026",
+      "derived": [
+        "W35",
+        "35",
+        "2026"
+      ],
+      "canonical": [
+        "W35",
+        "2026"
+      ]
+    },
+    {
+      "text": "v2",
+      "derived": [
+        "v2"
+      ],
+      "canonical": [
+        "v2"
+      ]
+    },
+    {
+      "text": "v2.0",
+      "derived": [
+        "v2",
+        "0",
+        "v20"
+      ],
+      "canonical": [
+        "v2",
+        "0"
+      ]
+    },
+    {
+      "text": "r2",
+      "derived": [
+        "r2"
+      ],
+      "canonical": [
+        "r2"
+      ]
+    },
+    {
+      "text": "granite-r2 model",
+      "derived": [
+        "granite",
+        "r2",
+        "graniter2",
+        "model"
+      ],
+      "canonical": [
+        "granite",
+        "r2",
+        "model"
+      ]
+    },
+    {
+      "text": "graniteR2",
+      "derived": [
+        "graniteR2",
+        "granite",
+        "R2"
+      ],
+      "canonical": [
+        "graniteR2"
+      ]
+    },
+    {
+      "text": "SD500",
+      "derived": [
+        "SD500",
+        "SD",
+        "500"
+      ],
+      "canonical": [
+        "SD500"
+      ]
+    },
+    {
+      "text": "iPhone15",
+      "derived": [
+        "iPhone15",
+        "i",
+        "Phone15",
+        "Phone",
+        "15"
+      ],
+      "canonical": [
+        "iPhone15"
+      ]
+    },
+    {
+      "text": "Q3FY26",
+      "derived": [
+        "Q3FY26",
+        "Q3",
+        "FY26",
+        "FY",
+        "26"
+      ],
+      "canonical": [
+        "Q3FY26"
+      ]
+    },
+    {
+      "text": "fy27Planning",
+      "derived": [
+        "fy27Planning",
+        "fy27",
+        "Planning",
+        "fy",
+        "27"
+      ],
+      "canonical": [
+        "fy27Planning"
+      ]
+    },
+    {
+      "text": "a1b2c3d4",
+      "derived": [
+        "a1b2c3d4"
+      ],
+      "canonical": [
+        "a1b2c3d4"
+      ]
+    },
+    {
+      "text": "1x1",
+      "derived": [
+        "1x1"
+      ],
+      "canonical": [
+        "1x1"
+      ]
+    },
+    {
+      "text": "5th",
+      "derived": [
+        "5th"
+      ],
+      "canonical": [
+        "5th"
+      ]
+    },
+    {
+      "text": "1990s",
+      "derived": [
+        "1990s"
+      ],
+      "canonical": [
+        "1990s"
+      ]
+    },
+    {
+      "text": "1990's music",
+      "derived": [
+        "1990",
+        "s",
+        "1990s",
+        "music"
+      ],
+      "canonical": [
+        "1990",
+        "s",
+        "music"
+      ]
+    },
+    {
+      "text": "3d printing",
+      "derived": [
+        "3d",
+        "printing"
+      ],
+      "canonical": [
+        "3d",
+        "printing"
+      ]
+    },
+    {
+      "text": "4b2c",
+      "derived": [
+        "4b2c"
+      ],
+      "canonical": [
+        "4b2c"
+      ]
+    },
+    {
+      "text": "x86",
+      "derived": [
+        "x86",
+        "86"
+      ],
+      "canonical": [
+        "x86"
+      ]
+    },
+    {
+      "text": "h264",
+      "derived": [
+        "h264",
+        "264"
+      ],
+      "canonical": [
+        "h264"
+      ]
+    },
+    {
+      "text": "covid19",
+      "derived": [
+        "covid19",
+        "covid",
+        "19"
+      ],
+      "canonical": [
+        "covid19"
+      ]
+    },
+    {
+      "text": "mp3 player",
+      "derived": [
+        "mp3",
+        "mp",
+        "player"
+      ],
+      "canonical": [
+        "mp3",
+        "player"
+      ]
+    },
+    {
+      "text": "fy2",
+      "derived": [
+        "fy2",
+        "fy"
+      ],
+      "canonical": [
+        "fy2"
+      ]
+    },
+    {
+      "text": "W1",
+      "derived": [
+        "W1"
+      ],
+      "canonical": [
+        "W1"
+      ]
+    },
+    {
+      "text": "ab12ab",
+      "derived": [
+        "ab12ab",
+        "ab",
+        "12ab"
+      ],
+      "canonical": [
+        "ab12ab"
+      ]
+    },
+    {
+      "text": "theVerge",
+      "derived": [
+        "theVerge",
+        "the",
+        "Verge"
+      ],
+      "canonical": [
+        "theVerge"
+      ]
+    },
+    {
+      "text": "XMLParser",
+      "derived": [
+        "XMLParser",
+        "XML",
+        "Parser"
+      ],
+      "canonical": [
+        "XMLParser"
+      ]
+    },
+    {
+      "text": "blogs/theVerge",
+      "derived": [
+        "blogs",
+        "theVerge",
+        "the",
+        "Verge",
+        "blogstheVerge"
+      ],
+      "canonical": [
+        "blogs",
+        "theVerge"
+      ]
+    },
+    {
+      "text": "ryan's FY27 notes",
+      "derived": [
+        "ryan",
+        "FY27",
+        "FY",
+        "27",
+        "notes"
+      ],
+      "canonical": [
+        "ryan",
+        "FY27",
+        "notes"
+      ]
+    },
+    {
+      "text": "ŞehİR12",
+      "derived": [
+        "ŞehİR12",
+        "Şeh",
+        "İR12",
+        "İR",
+        "12"
+      ],
+      "canonical": [
+        "ŞehİR12"
+      ]
+    },
+    {
+      "text": "café9",
+      "derived": [
+        "café9",
+        "café"
+      ],
+      "canonical": [
+        "café9"
+      ]
+    },
+    {
+      "text": "E5th",
+      "derived": [
+        "E5th",
+        "5th"
+      ],
+      "canonical": [
+        "E5th"
+      ]
+    },
+    {
+      "text": "100-198+E+5th+St+Garage",
+      "derived": [
+        "100",
+        "198",
+        "100198",
+        "E",
+        "5th",
+        "St",
+        "Garage"
+      ],
+      "canonical": [
+        "100",
+        "198",
+        "E",
+        "5th",
+        "St",
+        "Garage"
+      ]
+    },
+    {
+      "text": "id=12345&ref=hn",
+      "derived": [
+        "id",
+        "12345",
+        "ref",
+        "hn"
+      ],
+      "canonical": [
+        "id",
+        "12345",
+        "ref",
+        "hn"
+      ]
+    },
+    {
+      "text": "2026-W35",
+      "derived": [
+        "2026",
+        "W35",
+        "35",
+        "2026W35"
+      ],
+      "canonical": [
+        "2026",
+        "W35"
+      ]
+    },
+    {
+      "text": "S3 bucket",
+      "derived": [
+        "S3",
+        "bucket"
+      ],
+      "canonical": [
+        "S3",
+        "bucket"
+      ]
+    },
+    {
+      "text": "U.S.A",
+      "derived": [
+        "U",
+        "S",
+        "A",
+        "USA"
+      ],
+      "canonical": [
+        "U",
+        "S",
+        "A"
+      ]
+    },
+    {
+      "text": "Hybrid search, BM25 + dense!",
+      "derived": [
+        "Hybrid",
+        "search",
+        "BM25",
+        "BM",
+        "25",
+        "dense"
+      ],
+      "canonical": [
+        "Hybrid",
+        "search",
+        "BM25",
+        "dense"
+      ]
+    },
+    {
+      "text": "iOS17 release",
+      "derived": [
+        "iOS17",
+        "i",
+        "OS17",
+        "OS",
+        "17",
+        "release"
+      ],
+      "canonical": [
+        "iOS17",
+        "release"
+      ]
+    },
+    {
+      "text": "macOS14.2",
+      "derived": [
+        "macOS14",
+        "mac",
+        "OS14",
+        "OS",
+        "14",
+        "2",
+        "macOS142"
+      ],
+      "canonical": [
+        "macOS14",
+        "2"
+      ]
+    },
+    {
+      "text": "k8s",
+      "derived": [
+        "k8s",
+        "8s"
+      ],
+      "canonical": [
+        "k8s"
+      ]
+    },
+    {
+      "text": "l10n i18n",
+      "derived": [
+        "l10n",
+        "10n",
+        "i18n",
+        "18n"
+      ],
+      "canonical": [
+        "l10n",
+        "i18n"
+      ]
+    },
+    {
+      "text": "B2B2C",
+      "derived": [
+        "B2B2C",
+        "B2",
+        "B2",
+        "C"
+      ],
+      "canonical": [
+        "B2B2C"
+      ]
+    },
+    {
+      "text": "win11",
+      "derived": [
+        "win11",
+        "win",
+        "11"
+      ],
+      "canonical": [
+        "win11"
+      ]
+    },
+    {
+      "text": "H1 H2 heading",
+      "derived": [
+        "H1",
+        "H2",
+        "heading"
+      ],
+      "canonical": [
+        "H1",
+        "H2",
+        "heading"
+      ]
+    },
+    {
+      "text": "abc123def456",
+      "derived": [
+        "abc123def456",
+        "abc",
+        "123def",
+        "456"
+      ],
+      "canonical": [
+        "abc123def456"
+      ]
+    },
+    {
+      "text": "Llama3.1-8B",
+      "derived": [
+        "Llama3",
+        "Llama",
+        "1",
+        "8B",
+        "8",
+        "B",
+        "Llama318B"
+      ],
+      "canonical": [
+        "Llama3",
+        "1",
+        "8B"
+      ]
+    },
+    {
+      "text": "ab٢٣",
+      "derived": [
+        "ab٢٣",
+        "ab",
+        "٢٣"
+      ],
+      "canonical": [
+        "ab٢٣"
+      ]
+    },
+    {
+      "text": "FY２７",
+      "derived": [
+        "FY２７",
+        "FY",
+        "２７"
+      ],
+      "canonical": [
+        "FY２７"
+      ]
+    },
+    {
+      "text": "km²",
+      "derived": [
+        "km²"
+      ],
+      "canonical": [
+        "km²"
+      ]
+    },
+    {
+      "text": "x²y",
+      "derived": [
+        "x²y"
+      ],
+      "canonical": [
+        "x²y"
+      ]
+    },
+    {
+      "text": "Ⅻ12",
+      "derived": [
+        "Ⅻ12"
+      ],
+      "canonical": [
+        "Ⅻ12"
+      ]
+    },
+    {
+      "text": "tier①",
+      "derived": [
+        "tier①"
+      ],
+      "canonical": [
+        "tier①"
+      ]
+    },
+    {
+      "text": "٢٣ab",
+      "derived": [
+        "٢٣ab"
+      ],
+      "canonical": [
+        "٢٣ab"
+      ]
+    },
+    {
+      "text": "gpt４o",
+      "derived": [
+        "gpt４o",
+        "gpt",
+        "４o"
+      ],
+      "canonical": [
+        "gpt４o"
+      ]
+    }
+  ]
+}

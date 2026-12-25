@@ -142,3 +142,15 @@ describe('rank — recency ε-tiebreaker (2026-06-11, [[Seek Rel]] §Recency Pla
         expect(results[0].ranking_signals.recency).toBe(0);
     });
 });
+
+describe('rank: title boost', () => {
+    it('adds the boost to the score, so a title match beats an equal note', () => {
+        const chunks = [chunk('Notes/Weekly log.md'), chunk('Notes/Quantization.md')];
+        const flat = new Float64Array([0.7, 0.7]);
+        const { results } = rank(chunks, flat, new Float64Array([0, 0]), 'quantization', 2, cfg);
+        expect(results.map(r => r.note_path)).toEqual(['Notes/Quantization.md', 'Notes/Weekly log.md']);
+        const [hit, other] = results;
+        expect(hit.ranking_signals.title_boost).toBeGreaterThan(0);
+        expect(hit.score - other.score).toBeCloseTo(hit.ranking_signals.title_boost, 10);
+    });
+});

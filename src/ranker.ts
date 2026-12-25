@@ -1,28 +1,12 @@
-// Hybrid ranker. Algorithm:
-//   1. dense_norm = TM2C2 theoretical norm of cosine  ((cos+1)/2)
-//   2. bm25_norm  = TM2C2 theoretical norm of BM25     (/ per-query THEORETICAL
-//                   bound from bm25.getQueryBound, clipped; falls back to the
-//                   per-query max when the bound is 0 — see fusion.ts)
-//   3. hybrid     = alpha * dense_norm + (1 - alpha) * bm25_norm
-//   4. recency    = 0.5^(days_old / halfLife)   // age via the vault's recencyKey
-//   5. final      = hybrid + eps * recency + title_boost
-//                   // ε-TIEBREAKER, not a blend
-//
-// FUSION HISTORY: through 2026-06-09 the linear blend min-max-normalized each
-// channel per query, which manufactured a false 1.00 dense winner on OOV/no-
-// opinion queries (the empty-note/opaque-ID bug). That was first patched with a
-// lexical-only floor + an absolute-cosine confidence gate (magic 0.79/0.83
-// thresholds), then replaced wholesale: an eval study (research + ~/seek-dnd-eval
-// OOV slice) showed per-query min-max IS the root cause and TM2C2 theoretical
-// normalization (fusion.ts) fixes it constant-free while improving aggregate
-// nDCG. The gate is deleted; see [[seek-empty-stub-dense-pollution]].
+// Hybrid ranker:
+//   dense_norm = (cos + 1) / 2
+//   bm25_norm  = BM25 / the query's theoretical bound, clipped (fusion.ts theoreticalNormBm25)
+//   hybrid     = alpha * dense_norm + (1 - alpha) * bm25_norm
+//   recency    = 0.5^(days_old / halfLife), age by the vault's recencyKey
+//   final      = hybrid + eps * recency + title_boost
 
 import { DEFAULT_SETTINGS, type ChunkMeta, type ScoredChunk, type RecencyKeyChoice } from './types';
-import { theoreticalNormDense, theoreticalNormBm25, hybridFusion, computeRecencyScore, recencyDate, titleMatchBoost, type TitleFuzzy } from './fusion';
-
-// (BlendMode deleted 2026-06-11: the opt-in 'rrf' mode is gone — linear TM2C2
-// is the only fusion. RRF lost the head-to-heads and discards score magnitude;
-// see fusion.ts and [[Seek Rel]] §Rejected Approaches.)
+import { theoreticalNormDense, theoreticalNormBm25, hybridFusion, computeRecencyScore, recencyDate, titleMatchBoost, type TitleFuzzy, type TitleSynonyms } from './fusion';
 
 export interface RankingConfig {
     alpha: number;
@@ -31,22 +15,17 @@ export interface RankingConfig {
     recencyKey: RecencyKeyChoice;
     createdProp: string;
     titleBoost: number;
-    // Typo tolerance for the title gate (fusion.ts TitleFuzzy): per query token,
-    // the edit budget it may fuzz by against title tokens. search.ts supplies it
-    // (OOV-in-index tokens only, FUZZY_BY_LENGTH budget) when fuzzy is on; absent
-    // = exact/prefix only, the pre-2026-11-12 behavior.
+    // Typo tolerance for the title gate: the edit budget per query token. search.ts supplies it when
+    // fuzzy is on; absent = exact and prefix only.
     titleFuzzy?: TitleFuzzy;
+    // Alias-dictionary mates for the title gate, the map BM25 expands with. search.ts supplies it when
+    // synonym expansion is on; absent = literal title tokens only.
+    titleSynonyms?: TitleSynonyms;
 }
 
-// ONE source of truth: the ranking defaults ARE the plugin's shipped settings
-// (types.ts DEFAULT_SETTINGS — the field comments there carry each value's
-// eval history). Until 2026-09-02 this object re-declared its own copy
-// (titleBoost 0.8 / ε 0.02·180d / recencyKey 'created') that had drifted from
-// what shipped (0.5 / 0·180d / 'modified'; 'created' is the default since
-// 2026-09-02), so the harness default, the unit
-// tests and the CLI help were all validating a config no install ran. Derive,
-// never re-declare. The live values still come from SeekSettings per search
-// (search.ts); this backs the eval harness and any caller that omits config.
+// Derived from the shipped settings, never re-declared: a second copy drifts, and tests and evals then
+// validate a config no install runs. Live values come from SeekSettings per search (search.ts); this
+// backs the eval harness and callers that omit config.
 export const DEFAULT_RANKING_CONFIG: RankingConfig = {
     alpha: DEFAULT_SETTINGS.denseWeight,
     recencyEpsilon: DEFAULT_SETTINGS.recencyEpsilon,
@@ -77,9 +56,7 @@ export function rank(
     query: string,
     topK: number,
     config: RankingConfig = DEFAULT_RANKING_CONFIG,
-    // Per-query theoretical BM25 bound (bm25.getQueryBound, threaded through
-    // search.ts from the same MiniSearch pass that produced bm25Scores).
-    // Omitted/0 → fusion falls back to the empirical per-query max.
+    // Per-query BM25 bound (bm25.ts getQueryBound). Omitted or 0: the per-query max is used instead.
     bm25Bound?: number,
 ): { results: ScoredChunk[]; breakdown: RankBreakdown } {
     const n = chunks.length;
@@ -91,13 +68,9 @@ export function rank(
         };
     }
 
-    // ---- Lexical-only floor (belt-and-suspenders) ----
-    // Title-only fallbacks for body-LESS notes (chunker.ts) embed as just their
-    // title — a content-free near-neighbor. TM2C2 already stops a flat/noisy dense
-    // channel from manufacturing a winner, so this floor is no longer load-bearing,
-    // but flooring such chunks to the real-candidate min is cheap insurance (BM25's
-    // 3.0x title boost still finds them by name). Mask a COPY so the caller's raw
-    // cosines stay intact for telemetry (denseRaw).
+    // ---- Lexical-only floor ----
+    // A lexicalOnly chunk's vector is just its title, which sits near many queries. Floor it to the
+    // lowest real candidate. Mask a COPY so the raw cosines stay intact for denseRaw.
     let denseForNorm: Float64Array | Float32Array | number[] = denseScores;
     let anyLexicalOnly = false;
     let denseRealMin = Infinity;
@@ -112,17 +85,11 @@ export function rank(
         denseForNorm = masked;
     }
 
-    // TM2C2 theoretical normalization (fusion.ts): fixed endpoints, so a no-opinion
-    // dense channel stays flat and cannot out-vote a real BM25 hit. denseNorm/bm25Norm
-    // are reported as ranking_signals. (The opt-in RRF blend mode was deleted
-    // 2026-06-11 — linear TM2C2 is the only fusion.)
     const denseNorm = theoreticalNormDense(denseForNorm);
     const bm25Norm = theoreticalNormBm25(bm25Scores, bm25Bound);
     const hybrid = hybridFusion(denseNorm, bm25Norm, config.alpha);
 
-    // Recency reads through the SHARED recencyDate accessor (fusion.ts) with the
-    // vault-global recencyKey, the same source the S1 candidate arm (search.ts
-    // topByRecency) and browseOrder use — arm ⇄ scorer ⇄ browse must agree.
+    // Read the date through recencyDate, as the candidate arm and browseOrder do, so they agree.
     const recency = new Float64Array(n);
     for (let i = 0; i < n; i++) {
         recency[i] = computeRecencyScore(recencyDate(chunks[i], config.recencyKey, config.createdProp), {
@@ -130,7 +97,7 @@ export function rank(
         });
     }
 
-    const titleBoost = titleMatchBoost(query, chunks, config.titleBoost, true, config.titleFuzzy);
+    const titleBoost = titleMatchBoost(query, chunks, config.titleBoost, true, config.titleFuzzy, config.titleSynonyms);
 
     const final = new Float64Array(n);
     for (let i = 0; i < n; i++) final[i] = hybrid[i] + config.recencyEpsilon * recency[i] + titleBoost[i];
@@ -142,10 +109,8 @@ export function rank(
 
     const results: ScoredChunk[] = top.map(idx => ({
         ...chunks[idx],
-        // Frame-lite: the frame holds metadata only, so the body is a placeholder
-        // here — search.ts hydrates `content` on the ≤topK survivors before
-        // snippets/render (and the modal highlight). Keep it a string, not
-        // optional, so every ScoredChunk consumer stays total.
+        // The frame holds metadata only. search.ts fills `content` for the survivors before snippets.
+        // A string, not optional, so ScoredChunk consumers need no null check.
         content: '',
         score: safeFloat(final[idx]),
         ranking_signals: {
@@ -154,8 +119,7 @@ export function rank(
             hybrid: safeFloat(hybrid[idx]),
             recency: safeFloat(recency[idx]),
             title_boost: safeFloat(titleBoost[idx]),
-            // Original cosine, before the lexical-only floor + min-max above.
-            // denseScores is the untouched input array (the floor masks a copy).
+            // Original cosine, before the lexical-only floor and normalization.
             denseRaw: safeFloat(denseScores[idx]),
         },
     }));
@@ -166,8 +130,7 @@ export function rank(
     };
 }
 
-// Cosine similarity for dense scores. Inputs must already be unit-normalized
-// (transformers.js with normalize:true does this for us in the embedder).
+// Dot product, which is cosine only for unit-normalized inputs (the embedder guarantees that).
 export function cosineScores(
     queryVec: Float32Array,
     chunkVecs: Float32Array[],

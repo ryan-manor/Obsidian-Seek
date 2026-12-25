@@ -5,7 +5,7 @@
 // a click and an Enter on the same row) must not double-count.
 
 import { describe, it, expect, vi } from 'vitest';
-import { TFile } from 'obsidian';
+import { MarkdownView, TFile } from 'obsidian';
 import { SeekSearchModal, OpenGate, openMethodFor, DUPLICATE_OPEN_MS, type ResultOpenInfo } from './search-modal';
 import type { ScoredChunk, ClickEntry } from './types';
 
@@ -68,7 +68,7 @@ function harness() {
     const settings = { altOpenLocation: 'tab', navTitleBoost: 0.5 } as never;
     const modal = new SeekSearchModal(
         {} as never, {} as never, logger as never,
-        { ready: true, promise: Promise.resolve() }, settings,
+        { ready: true, promise: Promise.resolve(), ensure: () => Promise.resolve() }, settings,
         undefined, undefined, undefined, '', null,
         undefined, (info) => relayed.push(info),
     );
@@ -123,6 +123,20 @@ describe('SeekSearchModal open paths', () => {
         expect(h.opened).toEqual(['a.md']);
     });
 
+    it('a result whose file is gone logs no open and leaves the modal usable', async () => {
+        const h = harness();
+        const m = h.modal as unknown as { app: { vault: { getAbstractFileByPath: (p: string) => unknown } } };
+        const real = m.app.vault.getAbstractFileByPath;
+        m.app.vault.getAbstractFileByPath = () => null;
+        await h.call('openResult', chunk('a'), 1, false, 'click');
+        expect(h.relayed).toEqual([]);
+        expect(h.clicks).toEqual([]);
+        m.app.vault.getAbstractFileByPath = real;
+        await h.call('openResult', chunk('b'), 2, false, 'click');
+        expect(h.opened).toEqual(['b.md']);
+        expect(h.clicks).toHaveLength(1);
+    });
+
     it('click / mod-click / enter / mod-enter all emit the same schema', async () => {
         const keys: string[][] = [];
         for (const [method, newTab] of [['click', false], ['mod-click', true], ['enter', false], ['mod-enter', true], ['tap', false]] as const) {
@@ -134,5 +148,29 @@ describe('SeekSearchModal open paths', () => {
             keys.push(Object.keys(h.relayed[0]).sort());
         }
         for (const k of keys) expect(k).toEqual(keys[0]);
+    });
+});
+
+describe('where an opened result lands', () => {
+    // Obsidian restores a note's last scroll position, so both landings must be explicit.
+    const open = async (newTab: boolean, startLine: number, signals?: object) => {
+        const h = harness();
+        const setCursor = vi.fn();
+        const view = Object.assign(new (MarkdownView as unknown as new () => object)(), { editor: { setCursor, scrollIntoView: vi.fn(), posToOffset: () => 0 } });
+        const app = (h.modal as unknown as { app: { workspace: object; vault: object } }).app;
+        Object.assign(app.workspace, { getLeaf: () => ({ view, openFile: async () => {} }) });
+        Object.assign(app.vault, { cachedRead: async () => '' });
+        const r = { ...chunk('zzz'), start_line: startLine, open_signals: signals } as ScoredChunk;
+        void h.call('openResult', r, 1, newTab, newTab ? 'mod-click' : 'click');
+        await new Promise(ok => setTimeout(ok, 0));
+        return setCursor.mock.calls;
+    };
+
+    it.each([['plain', false], ['new-tab', true]])('%s open scrolls to a distinct section', async (_n, newTab) => {
+        expect(await open(newTab, 200, { headingCov: 1 })).toEqual([[{ line: 199, ch: 0 }]]);
+    });
+
+    it.each([['plain', false], ['new-tab', true]])('%s open scrolls to the top otherwise', async (_n, newTab) => {
+        expect(await open(newTab, 2)).toEqual([[{ line: 0, ch: 0 }]]);
     });
 });

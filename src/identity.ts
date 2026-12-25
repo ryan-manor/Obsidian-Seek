@@ -1,91 +1,80 @@
-// The single source of truth for the index's *version identity* — the build
-// fingerprint every "is this index still valid?" gate derives from. Shipping a
-// new version is then one constant bump in one home module; no gate edits, no
-// per-version migration code.
+// The index's version identity: the build fingerprint behind every "is this index still valid?" gate.
+// Shipping a new version is one constant bump in its home module.
 //
-// Two gates consume this, and they compare DIFFERENT slices on purpose:
-//
-//   • Local IDB index  → identityMatches() below. The fields whose change makes
-//     the stored *dense vectors* / chunk_ids unusable, so a mismatch means
-//     "re-embed or re-hydrate this device".
-//   • Cross-device sidecar → metaAccepts() in sidecar-meta.ts (expectation built
-//     by expectationFor()). A narrower slice: a producer on a different dbVersion
-//     or analyzerVersion can still hand this device reproducible chunk_ids +
-//     comparable vectors, so the sidecar must hydrate across those.
-//
-// Conflating the two would wrongly refuse valid cross-device hydration on a
-// dbVersion- or analyzer-only bump, so the SLICES stay distinct — only the
-// SOURCE of the constants (pluginIdentity) is shared.
+// Two gates compare DIFFERENT slices of it, on purpose:
+//   - Local index: identityMatches() below. A mismatch means the stored vectors or chunk_ids are
+//     unusable, so re-embed or re-hydrate this device.
+//   - Cross-device sidecar: metaAccepts() in sidecar-meta.ts (expectation from expectationFor()).
+//     Narrower: a producer on another dbVersion or analyzerVersion still has reproducible ids and
+//     comparable vectors, so its sidecar must hydrate. Merging the gates would refuse it.
 
 import { DB_VERSION, type MetaConfig } from './index-store';
+import { ACTIVE_MODEL_SPEC } from './model-registry';
 import { CHUNKER_VERSION } from './chunker';
+import { chunkingProfile } from './para-chunks';
 import { ANALYZER_VERSION } from './bm25';
 import { SIDECAR_FORMAT } from './sidecar';
-import { MODEL_ID, MODEL_REVISION, EMBEDDING_DIM, LEGACY_ENGLISH_MODEL_ID } from './embedder';
+import { MODEL_ID, INDEX_REVISION, EMBEDDING_DIM, LEGACY_ENGLISH_MODEL_ID } from './embedder';
 
 export interface IndexIdentity {
     dbVersion: number; // IndexedDB schema (index-store.ts) — enforced natively by IDB's onupgradeneeded
     chunkerVersion: number; // chunk content+suffix derivation (chunker.ts) — feeds both embed bytes AND chunk_id
+    chunking?: string; // opt-in chunking on top of chunkerVersion (para-chunks.ts); absent = default
     analyzerVersion: string; // BM25 token space / scoring (bm25.ts) — lexical-only, esbuild-injected ('dev' under vitest)
     sidecarFormat: number; // cross-device file protocol (sidecar.ts)
     modelId: string; // embedding model repo (embedder.ts)
-    revision: string | null; // pinned model commit sha, or null = track main (embedder.ts)
+    revision: string | null; // which weights: content id, or pinned commit sha, or null = track main (embedder.ts INDEX_REVISION)
     dim: number; // embedding dimension (embedder.ts)
 }
 
-// Read lazily (only when CALLED, never at module load) so the Phase-2
-// index-store ↔ identity import cycle stays TDZ-safe: every constant is resolved
-// by the time any runtime code invokes this.
+// Call it, never read it at module load: index-store and this module import each other, so the
+// constants may not be initialized yet at load time.
 export function pluginIdentity(): IndexIdentity {
     return {
         dbVersion: DB_VERSION,
         chunkerVersion: CHUNKER_VERSION,
+        chunking: chunkingProfile(),
         analyzerVersion: ANALYZER_VERSION,
         sidecarFormat: SIDECAR_FORMAT,
         modelId: MODEL_ID,
-        revision: MODEL_REVISION,
+        revision: INDEX_REVISION,
         dim: EMBEDDING_DIM,
     };
 }
 
-// The LOCAL dense-index gate. Compares only the fields whose change invalidates
-// the stored vectors / chunk_id space — i.e. the fields for which the only honest
-// recovery is to re-embed (desktop) or re-hydrate (mobile):
+// The LOCAL dense-index gate. Compares only the fields whose change makes re-embedding or re-hydrating
+// the only honest recovery:
 //
-//   chunkerVersion — chunk content+suffix feed the embed bytes and the chunk_id
-//   modelId, revision — different weights ⇒ vectors are not comparable
-//   dim — defensive; guards a model/dim misconfig (see main.ts EMBEDDING_DIM check)
+//   chunkerVersion: chunk text and suffix feed the embedded text and the chunk_id
+//   chunking: same, for the paragraph passages; absent and '' are equal
+//   modelId, revision: vectors from different weights are not comparable
+//   dim: guards a model/dim misconfiguration
 //
-// Deliberately EXCLUDED (a mismatch here is NOT a re-embed trigger):
+// Deliberately EXCLUDED, since a mismatch must not trigger a re-embed:
 //
-//   analyzerVersion — lexical only. The BM25 blob stamp (search.ts) refits from
-//     the intact chunk bodies on a mismatch, so an analyzer bump needs no nuke.
-//   dbVersion — IndexedDB enforces it structurally: opening at a new DB_VERSION
-//     fires onupgradeneeded, which already empties the stores.
-//   sidecarFormat — governs the cross-device file protocol (metaAccepts), not the
-//     validity of the local index.
+//   analyzerVersion: lexical only. search.ts refits BM25 from the stored chunk bodies.
+//   dbVersion: IndexedDB enforces it itself through onupgradeneeded.
+//   sidecarFormat: governs the cross-device files (metaAccepts), not the local index.
 export function identityMatches(a: IndexIdentity, b: IndexIdentity): boolean {
     return (
         a.chunkerVersion === b.chunkerVersion &&
+        (a.chunking ?? '') === (b.chunking ?? '') &&
         a.modelId === b.modelId &&
         a.revision === b.revision &&
         a.dim === b.dim
     );
 }
 
-// The identity a STORED index reports, for comparison against pluginIdentity() via
-// identityMatches. Legacy / torn metas (written before the identity fields existed)
-// map every missing field to a value that GUARANTEES a mismatch — an unstamped index
-// must be treated as stale and rebuilt, never silently accepted:
-//   chunkerVersion ?? -1   — no real CHUNKER_VERSION is negative
-//   modelId ?? LEGACY      — a pre-2026-06-10 unstamped index can only be english-r2
-//   revision ?? null       — a pinned-sha build won't match null
-// (analyzerVersion / dbVersion / sidecarFormat are carried for completeness but are
-// not compared by identityMatches.)
+// The identity a STORED index reports. Fields missing from legacy or torn metas map to values that
+// guarantee a mismatch, so an unstamped index is rebuilt and never silently accepted:
+//   chunkerVersion ?? -1: no real CHUNKER_VERSION is negative
+//   modelId ?? LEGACY: an unstamped index can only come from that model
+//   revision ?? null: does not match a build with pinned weights
 export function identityFromMeta(meta: MetaConfig): IndexIdentity {
     return {
         dbVersion: meta.schemaVersion,
         chunkerVersion: meta.chunkerVersion ?? -1,
+        chunking: meta.chunking,
         analyzerVersion: meta.analyzerVersion ?? '',
         sidecarFormat: SIDECAR_FORMAT,
         modelId: meta.modelId ?? LEGACY_ENGLISH_MODEL_ID,
@@ -94,54 +83,81 @@ export function identityFromMeta(meta: MetaConfig): IndexIdentity {
     };
 }
 
-// Should an index-write pass STAMP the live build identity into its meta (and refit
-// the dense-cosine background), versus carry the prior meta's fields forward unchanged?
+// Should an index-write pass STAMP the live identity into its meta (and refit the dense-cosine
+// background), or carry the prior meta's fields forward?
 //
-//   • A FULL reindex always stamps — it rebuilt the whole index from the live build.
-//   • An INCREMENTAL pass normally preserves prevMeta, so a few changed files can't
-//     re-stamp a stale index as current — EXCEPT the cold first-build, where the store
-//     was empty when the pass began. That pass IS the current build (every chunk it
-//     writes is freshly embedded by this build) AND, as one whole-vault incremental,
-//     it saw the entire corpus — so it claims the live identity + computes the
-//     background, exactly like a full reindex.
+//   - A FULL reindex always stamps.
+//   - An INCREMENTAL pass keeps prevMeta, so a few changed files can't mark a stale index as current.
+//     Exception: the store was empty when the pass began, so everything it writes is from this build.
+//     Without that exception a cold build stays unstamped and the gate reindexes forever.
 //
-// The emptiness gate is load-bearing and deliberately strict: a NON-empty store that
-// happens to carry no identity is a LEGACY index (older chunker/model, written before
-// the identity fields existed). It must stay "stale" so the version gate rebuilds it —
-// stamping the live identity onto it would falsely mark old-chunker/old-model vectors
-// as current. So the trigger is "store was empty", never "prevMeta lacks identity".
-//
-// This is the fix for the spurious-heal loop: a cold build that copied the empty meta's
-// absent identity wrote `undefined`, which identityFromMeta maps to a guaranteed
-// mismatch (-1 / null), so the gate re-launched a full reindex forever.
+// The trigger must be "store was empty", never "prevMeta lacks identity": a NON-empty store without
+// identity is a LEGACY index, and stamping it would pass off old vectors as current.
 export function shouldStampLiveIdentity(mode: 'full' | 'incremental', storeWasEmpty: boolean): boolean {
     return mode === 'full' || storeWasEmpty;
 }
 
-// Is a version-mismatched index eligible for the cheap embed-free heal (stamp the
-// live identity in place), or is it GENUINELY old and must take the full reindex /
-// wait path? Pure gate for reconcileIdentityInPlace (search.ts) — the content proof
-// (computeDelta) and the stamp I/O live there; this decides only whether stamping is
-// SAFE at all, from the stored meta alone.
+// Must an incremental pass leave changed notes alone until the full reindex, because what it would write
+// does not belong beside what is stored? Two cases: other weights, or other chunking.
 //
-//   'stale'    — meta carries a PRESENT chunkerVersion (a real, stamped identity that
-//                the gate found differing → old chunker, or model/dim bumped on a
-//                stamped index), OR the stored modelId/dim ≠ the live build. The
-//                modelId/dim check is the CROSS-MODEL GUARD: an unstamped index whose
-//                vectors are from a different model (e.g. legacy english-r2, or an
-//                absent modelId) must never be stamped current — query-vs-doc vectors
-//                would be cross-model garbage, the one outcome that is WRONG not stale.
-//   'eligible' — merely UNSTAMPED and from the current model+dim. The mismatch that
-//                triggered the heal is, by construction, only the absent
-//                chunkerVersion/revision; those can't be verified without re-chunking
-//                (the embed/tokenizer cost we avoid on mobile), so they are assumed
-//                current — worst case stale chunk BOUNDARIES (same text, same model →
-//                stale, never wrong). The caller then proves the files are unchanged.
+// Weights: modelId alone is not enough, since new weights can keep the repo name and move only the
+// revision. chunk_ids hash text, so old and new vectors share ids. The flush after such a delta would
+// write sidecar meta at the NEW identity over shards of OLD vectors, and rebuildFromSidecar would
+// accept them.
+//
+// `live.modelId` is the loaded embedder's. An index with neither revision nor chunkerVersion was never
+// stamped (a build cut off early, or legacy). It is refused only when the live weights have a content
+// id, because nothing else says what its vectors came from. An empty store has nothing to mix with.
+//
+// Chunking: the vectors are fine, but the same restamp makes rebuildFromSidecar accept this device's
+// half-converted shards, and every long note not yet edited drops out of search. Waiting also makes a
+// toggle that is undone before the reindex free.
+export function deltaMustWait(
+    meta: Pick<MetaConfig, 'modelId' | 'chunkerVersion' | 'revision' | 'chunking'>,
+    live: { modelId: string; revision: string | null; chunking?: string; hasContentId: boolean },
+    storeWasEmpty: boolean,
+): boolean {
+    if ((meta.modelId ?? LEGACY_ENGLISH_MODEL_ID) !== live.modelId) return true;
+    if (storeWasEmpty) return false;
+    if ((meta.chunking ?? '') !== (live.chunking ?? '')) return true;
+    if (meta.revision === undefined && meta.chunkerVersion === undefined) return live.hasContentId;
+    return (meta.revision ?? null) !== live.revision;
+}
+
+// Can a version-mismatched index be healed without embedding (stamp the live identity in place), or must
+// it take the full reindex / wait path? Decides from the stored meta alone whether stamping is SAFE;
+// reconcileIdentityInPlace (search.ts) then proves the files are unchanged and does the I/O.
+//
+//   'stale': a PRESENT chunkerVersion (a real stamp that the gate found differing), or a stored
+//     modelId/dim other than the live build's. The second is the CROSS-MODEL GUARD: vectors from
+//     another model must never be stamped current, because the results would be garbage, not just old.
+//   'eligible': merely UNSTAMPED, same model and dim. chunkerVersion can't be verified without
+//     re-chunking (the tokenizer cost this avoids on mobile), so it is assumed current. Worst case is
+//     stale chunk BOUNDARIES. Weights with a content id are stricter: reindexAllInner records the
+//     revision and chunking when it resets the store, so a cut-off rebuild says what it used, and one
+//     that says nothing or something else is 'stale'.
 export function identityHealEligibility(
-    meta: Pick<MetaConfig, 'chunkerVersion' | 'modelId' | 'embeddingDim'>,
-    live: { modelId: string; dim: number } = { modelId: MODEL_ID, dim: EMBEDDING_DIM },
+    meta: Pick<MetaConfig, 'chunkerVersion' | 'modelId' | 'embeddingDim' | 'revision' | 'chunking'>,
+    live: { modelId: string; dim: number; contentId?: string; chunking?: string } = { modelId: MODEL_ID, dim: EMBEDDING_DIM, contentId: ACTIVE_MODEL_SPEC.weightsId, chunking: chunkingProfile() },
 ): 'stale' | 'eligible' {
     if (meta.chunkerVersion !== undefined) return 'stale';                 // present, differing → genuinely old
     if (meta.modelId !== live.modelId || meta.embeddingDim !== live.dim) return 'stale'; // cross-model guard
+    if (live.contentId && meta.revision !== live.contentId) return 'stale';              // same model, other weights
+    if ((meta.chunking ?? '') !== (live.chunking ?? '')) return 'stale';
     return 'eligible';
+}
+
+// The (modelId, embeddingDim) pair an INCREMENTAL meta write should record. Both describe the same stored
+// vectors, so take BOTH from prevMeta or (cold first build, `live` given) BOTH from the live build.
+// Mixing them records a meta that describes no real index.
+export function carriedModelFields(
+    prev: Pick<MetaConfig, 'modelId' | 'embeddingDim'>,
+    live: { modelId: string; dim: number } | null,
+): { modelId: string | undefined; embeddingDim: number } {
+    // A stamped prev wins: on a cold-build delta the embed path already wrote the ACTUAL embedder's
+    // modelId, which can differ from `live` (the build constant).
+    if (prev.modelId != null) return { modelId: prev.modelId, embeddingDim: prev.embeddingDim };
+    if (live) return { modelId: live.modelId, embeddingDim: live.dim };
+    // Legacy unstamped index on an ordinary delta: leave it as stored so the gate still sees it as legacy.
+    return { modelId: undefined, embeddingDim: prev.embeddingDim };
 }

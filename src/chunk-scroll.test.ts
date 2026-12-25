@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { scrollEditorToLine, CHUNK_SCROLL_MARGIN_PX, type ScrollableEditor } from './chunk-scroll';
+import { scrollEditorToLine, landEditorForOpen, CHUNK_SCROLL_MARGIN_PX, type ScrollableEditor } from './chunk-scroll';
 
 // Stand-in for CodeMirror's EditorView: a class whose STATIC scrollIntoView
 // builds an effect, reached by the helper through `cm.constructor`.
@@ -48,5 +48,23 @@ describe('scrollEditorToLine', () => {
         const editor = makeEditor(undefined);
         scrollEditorToLine(editor, 1);
         expect(editor.setCursor).toHaveBeenCalledWith({ line: 0, ch: 0 });
+    });
+});
+
+describe('landEditorForOpen', () => {
+    it('a top verdict pins line 0, a chunk verdict lands on the start line', () => {
+        const top = makeEditor(undefined);
+        landEditorForOpen(top, 'top', 144);
+        expect(top.setCursor).toHaveBeenCalledWith({ line: 0, ch: 0 });
+        expect(top.scrollIntoView).toHaveBeenCalledWith({ from: { line: 0, ch: 0 }, to: { line: 0, ch: 0 } }, true);
+
+        const chunk = makeEditor(undefined);
+        landEditorForOpen(chunk, 'chunk', 144);
+        expect(chunk.setCursor).toHaveBeenCalledWith({ line: 143, ch: 0 });
+    });
+    it('a chunk verdict without a usable start line does not move the editor', () => {
+        const e = makeEditor(undefined);
+        landEditorForOpen(e, 'chunk', 0);
+        expect(e.setCursor).not.toHaveBeenCalled();
     });
 });

@@ -3,7 +3,8 @@
 // the synthetic invariants: the formula by hand, the bound/coverage contract, and the
 // index-lifecycle paths (fromJSON, discard tombstones, incremental add/remove).
 import { describe, it, expect } from 'vitest';
-import { MultiFieldBM25, FUZZY_BY_LENGTH, PREFIX_LAST_TOKEN } from './bm25';
+import { MultiFieldBM25, FUZZY_BY_LENGTH, PREFIX_LAST_TOKEN, BM25_COVERAGE_POW } from './bm25';
+import { theoreticalNormBm25 } from './fusion';
 import { BM25F_PARAMS, BM25F_KNOB_DEFAULTS, bm25fIdf, bm25fParamsFrom, bm25fSaturate, type Bm25fParams } from './bm25f';
 import type { Chunk } from './types';
 
@@ -119,16 +120,68 @@ describe('BM25F bound + coverage contract', () => {
         expect(bm.getScoresWithCoverage('austin zzqx', opts).bound).toBeCloseTo(bm.bm25fUpperBound('austin'), 12);
     });
 
-    it('a half-typed last token with prefix extensions keeps the old bound (no fuzzy UB)', () => {
+    it('a half-typed last token is bounded by its best prefix extension (no fuzzy UB)', () => {
         const bm = fit(CORPUS);
         // "pear" is OOV, prefix-extends to "pearl" and is also fuzzy-reachable (dist 1).
         const typeahead = bm.getScoresWithCoverage('austin pear', { ...BF, fuzzy: FUZZY_BY_LENGTH, prefix: PREFIX_LAST_TOKEN });
-        expect(typeahead.bound).toBeCloseTo(bm.bm25fUpperBound('austin'), 12);
+        const wp = 0.375 * 5 / (5 + 0.3 * 1);
+        expect(typeahead.bound).toBeCloseTo(bm.bm25fUpperBound('austin') + wp * bm.bm25fUpperBound('pearl'), 12);
         // Same token, prefix off: it's a plain typo, so the fuzzy bound applies.
         const typo = bm.getScoresWithCoverage('austin pear', { ...BF, fuzzy: FUZZY_BY_LENGTH });
         expect(typo.bound).toBeGreaterThan(bm.bm25fUpperBound('austin'));
         // A lone half-typed token keeps bound 0, i.e. fusion's /max fallback.
         expect(bm.getScoresWithCoverage('pear', { ...BF, fuzzy: FUZZY_BY_LENGTH, prefix: PREFIX_LAST_TOKEN }).bound).toBe(0);
+    });
+
+    // The channel as search.ts + ranker.ts build it: score x coverage^P over the bound.
+    const norm = (bm: MultiFieldBM25, q: string): Float64Array => {
+        const r = bm.getScoresWithCoverage(q, { ...BF, fuzzy: FUZZY_BY_LENGTH, prefix: PREFIX_LAST_TOKEN });
+        return theoreticalNormBm25(Float64Array.from(r.scores, (s, i) => s * r.coverage[i] ** BM25_COVERAGE_POW), r.bound);
+    };
+
+    it('half-typed last word: the note with both words beats the note with the finished one', () => {
+        const bm = fit([
+            chunk('one', 'Roadmap', 'roadmap roadmap'),
+            chunk('both', 'Plans', 'the roadmap covers each concept'),
+            chunk('x', 'Other', 'unrelated text'),
+        ]);
+        for (const q of ['roadmap concep', 'roadmap concept']) {
+            const v = norm(bm, q);
+            expect(v[1], q).toBeGreaterThan(v[0]);
+            expect(v[0], q).toBeLessThan(0.5);
+        }
+    });
+
+    it('a hyphenated or camelCase word is covered by any of its spellings', () => {
+        const bm = fit([
+            chunk('split', 'A', 'wi fi setup'), chunk('joined', 'B', 'wifi setup'), chunk('hyphen', 'C', 'wi-fi setup'),
+            chunk('half', 'D', 'setup only'), chunk('gh', 'E', 'github actions'), chunk('camel', 'F', 'GitHub actions'),
+            chunk('git', 'G', 'git actions'),
+        ]);
+        const wifi = bm.getScoresWithCoverage('wi-fi setup', BF).coverage;
+        expect([...wifi.slice(0, 3)]).toEqual([1, 1, 1]);
+        expect(wifi[3]).toBeCloseTo(1 / 3, 12);
+        const gh = bm.getScoresWithCoverage('GitHub actions', BF).coverage;
+        expect([...gh.slice(4, 6)]).toEqual([1, 1]);
+        expect(gh[6]).toBeCloseTo(2 / 3, 12);
+        // The legacy per-field path shares the denominator.
+        expect([...bm.getScoresWithCoverage('wi-fi setup').coverage.slice(0, 3)]).toEqual([1, 1, 1]);
+    });
+
+    it('a joined spelling that fuzzy-reaches one of its own parts covers only that part', () => {
+        const bm = fit([
+            chunk('part', 'A', 'pilot setup'), chunk('split', 'B', 'co pilot setup'), chunk('joined', 'C', 'copilot setup'),
+            chunk('typo', 'D', 'copilat setup'), chunk('phone', 'E', 'phone case'), chunk('iphone', 'F', 'iphone case'),
+            chunk('i', 'G', 'i case'),
+        ]);
+        for (const o of [{ ...BF, fuzzy: FUZZY_BY_LENGTH }, { fuzzy: FUZZY_BY_LENGTH }]) {
+            const c = bm.getScoresWithCoverage('co-pilot setup', o).coverage;
+            expect(c[0]).toBeCloseTo(2 / 3, 12);
+            expect([...c.slice(1, 4)]).toEqual([1, 1, 1]);
+            const phone = bm.getScoresWithCoverage('iPhone case', o).coverage;
+            expect(phone[4]).toBeLessThan(1);
+            expect(phone[5]).toBe(1);
+        }
     });
 
     it('a synonym mate scores at the discount and credits its SOURCE slot', () => {

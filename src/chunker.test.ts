@@ -556,7 +556,7 @@ describe('MarkdownChunker — v8 dense-channel hygiene (2026-06-28)', () => {
 
     // ── Issue 3: heading flattening flows into BOTH title and heading_path ──
     it('flattens a wikilink in a heading into the title and heading_path', () => {
-        const note = ['## Sync with [[Alex Goel|Alex]]', '', longBody].join('\n');
+        const note = ['## Sync with [[Alex Chen|Alex]]', '', longBody].join('\n');
         const [chunk] = chunker.chunkContent(note, 'Notes/Sync.md');
         expect(chunk.title).toContain('Sync with Alex');
         expect(chunk.title).not.toContain('[[');
@@ -670,11 +670,11 @@ describe('MarkdownChunker — link_terms reclamation (v10)', () => {
         const note = [
             '# Note',
             '',
-            '## Sync with [[Alex Goel|Alex]]',
+            '## Sync with [[Alex Chen|Alex]]',
             'Talked about the roadmap for quite some time, long enough to clear the minimum gate.',
         ].join('\n');
         const chunks = chunker.chunkContent(note, 'Notes/HeadingLink.md');
-        expect(chunks[0].link_terms).toBe('Alex Goel');
+        expect(chunks[0].link_terms).toBe('Alex Chen');
         expect(chunks[0].heading_path).toEqual(['Note', 'Sync with Alex']); // cleaned display in the path
     });
 

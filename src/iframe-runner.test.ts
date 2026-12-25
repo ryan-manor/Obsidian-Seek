@@ -159,10 +159,17 @@ describe('iframe child offline fetch — cache fallback (GH #11)', () => {
         await expect(f('https://huggingface.co/org/model/resolve/main/tokenizer.json')).rejects.toThrow('Failed to fetch');
     });
 
-    it('passes online responses through untouched, including HTTP errors', async () => {
-        const res404 = { status: 404 };
-        const f = makeOfflineFetch(async () => res404, SHA, open);
-        await expect(f('https://huggingface.co/org/model/resolve/main/config.json')).resolves.toBe(res404);
+    it('answers an HTTP error from the cache too (hub down, rate limit, proxy)', async () => {
+        for (const status of [403, 404, 429, 503]) {
+            const f = makeOfflineFetch(async () => ({ ok: false, status }), SHA, open);
+            await expect(f('https://huggingface.co/org/model/resolve/main/config.json')).resolves.toBe('CACHED_CONFIG');
+        }
+    });
+
+    it('passes a good response through, and an HTTP error when nothing is cached', async () => {
+        const ok = { ok: true, status: 200 }, res404 = { ok: false, status: 404 };
+        await expect(makeOfflineFetch(async () => ok, SHA, open)('https://huggingface.co/org/model/resolve/main/config.json')).resolves.toBe(ok);
+        await expect(makeOfflineFetch(async () => res404, SHA, open)('https://huggingface.co/org/model/resolve/main/tokenizer.json')).resolves.toBe(res404);
     });
 });
 
@@ -173,7 +180,8 @@ describe('iframe child Seek engine — bounded GPU steps', () => {
     const script = buildChildScript('https://example.com/cdn', 384);
 
     it('bounds adapter, device, encoder create and self-test, not the weight download', () => {
-        const fnStart = script.indexOf('async function loadWgsl');
+        // wgslDevice (shared adapter/device step) through both Seek-engine loaders.
+        const fnStart = script.indexOf('async function wgslDevice');
         const body = script.slice(fnStart, script.indexOf('async function loadModel', fnStart));
         expect(body).toContain("gpuStep(navigator.gpu.requestAdapter(), 'requestAdapter')");
         expect(body).toContain("gpuStep(deviceP, 'requestDevice')");

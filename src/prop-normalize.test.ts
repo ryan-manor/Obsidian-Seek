@@ -23,7 +23,7 @@ describe('toDisplayForm — canonical note name (basename only)', () => {
 
     it('drops the alias, keeping the target basename', () => {
         // Per the agreed policy: alias is display chrome; index the note name.
-        expect(toDisplayForm('[[Alex Goel|Alex]]')).toBe('Alex Goel');
+        expect(toDisplayForm('[[Alex Chen|Alex]]')).toBe('Alex Chen');
         expect(toDisplayForm('[[San Francisco|SF]]')).toBe('San Francisco');
     });
 

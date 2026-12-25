@@ -1,25 +1,15 @@
-// TaskContextTracker — attributes PerformanceObserver longtask entries to the
-// plugin phase that was running WHEN THE TASK RAN, not when the entry was
-// DELIVERED. The old stack read the top-of-stack at observer-callback time,
-// but the observer delivers entries only after the task ends — so the final
-// long task of any phase (pop already ran) and every task from an un-wrapped
-// path logged as 'idle'. Issue #5's report had 101 long-tasks, all 'idle',
-// and the triage stalled on exactly that ambiguity.
+// Attributes PerformanceObserver longtask entries to the plugin phase running WHEN THE TASK RAN,
+// not when the entry was delivered: delivery comes after the task ends, by which time the phase may
+// have popped.
 //
-// Model: push()/pop() record SPANS (context + start/end on the performance.now()
-// clock — the same clock longtask entry.startTime uses, both relative to the
-// main window's timeOrigin). attribute() maps a task interval onto the span
-// with the largest overlap; ties go to the LATEST-STARTED span so a nested
-// phase (a 'bm25-warm' refit inside a 'search') wins over its parent — the
-// inner span is the more specific diagnosis. No overlap at all → 'idle',
-// which now genuinely means "no Seek phase was running".
+// push()/pop() record spans on the performance.now() clock, the one longtask entry.startTime uses.
+// attribute() picks the span with the largest overlap; ties go to the latest-started, so a nested
+// phase wins over its parent. No overlap is 'idle'.
 //
-// pop() closes the LAST OPEN span of the caller's context (not a strict stack
-// discipline) so interleaved async lifetimes — a reindex outliving a modal
-// open — unwind correctly, preserving the old stack's tolerance.
+// pop() closes the LAST OPEN span of the caller's context, not strictly the top of a stack, so
+// interleaved async phases unwind correctly.
 
-// The phases worth distinguishing in a report. Kept as a type (not enum) so
-// LongTaskEntry.context stays a plain string in the NDJSON log.
+// A type and not an enum, so LongTaskEntry.context stays a plain string in the NDJSON log.
 export type TaskContext =
     | 'search'       // query path: modal keystroke → results
     | 'indexing'     // full reindex, incremental flush, or delta embed
@@ -34,18 +24,14 @@ interface Span {
     end: number | null;   // null = still open
 }
 
-// Closed spans older than this are pruned — longtask delivery lags the task by
-// at most a frame or two, so anything beyond a couple minutes can never be
-// needed for attribution again.
+// Closed spans older than this are pruned. Longtask delivery lags by a frame or two.
 const SPAN_RETENTION_MS = 120_000;
-// Hard cap on retained spans — a pathological push storm (e.g. a per-keystroke
-// bug) degrades attribution rather than growing memory unboundedly.
+// Hard cap, so a push storm degrades attribution instead of growing memory.
 const MAX_SPANS = 256;
 
 export class TaskContextTracker {
     private spans: Span[] = [];
-    // Injectable clock for tests; production uses performance.now() so spans
-    // share the longtask entries' timebase.
+    // Injectable for tests.
     constructor(private readonly now: () => number = () => performance.now()) {}
 
     push(c: TaskContext): void {
@@ -61,13 +47,11 @@ export class TaskContextTracker {
                 return;
             }
         }
-        // No open span of this context — a double-pop. Harmless: ignore.
+        // A double pop: harmless.
     }
 
-    // The context of the most recently opened still-open span — the old
-    // top-of-stack read. Behavioral consumers (the settings card's isIndexing,
-    // the mobile unload gate's `busy`) want "what is running NOW", which is a
-    // different question from attribute()'s "what was running THEN".
+    // The most recently opened span still open: what is running NOW. attribute() answers what was
+    // running THEN.
     current(): TaskContext | 'idle' {
         for (let i = this.spans.length - 1; i >= 0; i--) {
             if (this.spans[i].end === null) return this.spans[i].c;
@@ -75,14 +59,13 @@ export class TaskContextTracker {
         return 'idle';
     }
 
-    // Map a longtask interval to the best-overlapping span. `startMs` is the
-    // entry's startTime (performance.now() timebase), `durationMs` its duration.
+    // `startMs` is the entry's startTime, on the performance.now() timebase.
     attribute(startMs: number, durationMs: number): TaskContext | 'idle' {
         const taskEnd = startMs + durationMs;
         let best: Span | null = null;
         let bestOverlap = 0;
         for (const s of this.spans) {
-            const spanEnd = s.end ?? Number.POSITIVE_INFINITY;   // open span covers "now"
+            const spanEnd = s.end ?? Number.POSITIVE_INFINITY;
             const overlap = Math.min(taskEnd, spanEnd) - Math.max(startMs, s.start);
             if (overlap <= 0) continue;
             if (overlap > bestOverlap || (best !== null && overlap === bestOverlap && s.start > best.start)) {
@@ -94,11 +77,11 @@ export class TaskContextTracker {
     }
 
     private prune(): void {
-        if (this.spans.length < 64) return;   // cheap fast path for normal load
+        if (this.spans.length < 64) return;
         const cutoff = this.now() - SPAN_RETENTION_MS;
         this.spans = this.spans.filter(s => s.end === null || s.end >= cutoff);
-        // Still over cap after time-pruning: drop the oldest CLOSED spans.
-        // Open spans are never dropped — losing one would orphan its pop.
+        // Still over the cap: drop the oldest CLOSED spans. Never drop an open one, or its pop is
+        // orphaned.
         if (this.spans.length >= MAX_SPANS) {
             let excess = this.spans.length - MAX_SPANS + 1;
             this.spans = this.spans.filter(s => {

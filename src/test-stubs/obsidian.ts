@@ -51,6 +51,10 @@ export class Modal extends Component {
     open(): void {}
     close(): void {}
 }
+export class SuggestModal extends Modal {}
+// Base classes main.ts / settings-tab.ts extend at module load.
+export class Plugin extends Component {}
+export class PluginSettingTab extends Component {}
 export class MarkdownView extends Component {}
 export const MarkdownRenderer = {
     render: async (): Promise<void> => {},

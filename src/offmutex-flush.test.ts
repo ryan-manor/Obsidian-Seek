@@ -18,7 +18,10 @@ import { IndexStore } from './index-store';
 import { SearchOrchestrator } from './search';
 import { DEFAULT_SETTINGS } from './types';
 import { FakeVault, fakeEmbedder } from './test-harness/scenario';
-import { listDeviceShards, jsonlPathFor } from './sidecar';
+import { bulkAppend, listDeviceShards, scanJsonl, jsonlPathFor, metaPathFor, shardPathFor, Q_BYTES, SIDECAR_FORMAT, VEC_BYTES } from './sidecar';
+import { expectationFor, writeDeviceMeta } from './sidecar-meta';
+import { packSignBits, signBitsFromInt8 } from './binary';
+import { pluginIdentity } from './identity';
 
 const INDEX_DIR = 'plugins/seek-test/index';
 const DEVICE = 'test';
@@ -83,9 +86,9 @@ interface Rig {
     errors: string[];
 }
 
-async function boot(): Promise<Rig> {
-    const vault = new FakeVault();
-    const fa = new FakeAdapter();
+async function boot(shared?: Pick<Rig, 'vault' | 'fa'>, embedder = fakeEmbedder()): Promise<Rig> {
+    const vault = shared?.vault ?? new FakeVault();
+    const fa = shared?.fa ?? new FakeAdapter();
     // FakeVault ships adapter as an inert stub (scenarios run sidecar-off); this
     // rig swaps in a real fake so sidecarOn() paths have a live file surface.
     (vault as unknown as { adapter: unknown }).adapter = fa;
@@ -99,7 +102,7 @@ async function boot(): Promise<Rig> {
         append: async () => {},
         appendError: async (k: string) => { errors.push(k); },
     } as never;
-    const orch = new SearchOrchestrator(app, store, fakeEmbedder(), logger, structuredClone(DEFAULT_SETTINGS), null, INDEX_DIR);
+    const orch = new SearchOrchestrator(app, store, embedder, logger, structuredClone(DEFAULT_SETTINGS), null, INDEX_DIR);
     return { vault, fa, store, orch, errors };
 }
 
@@ -256,5 +259,235 @@ describe('1C — sidecar flush outside the write mutex', () => {
             .map(l => JSON.parse(l) as { mtime: number });
         expect(lines.some(l => l.mtime === 2000)).toBe(true);
         expect(lines.some(l => l.mtime === 3000)).toBe(false);
+    });
+});
+
+// Same sidecar-on rig: the boot heal must not wipe an index it can't refill.
+describe('rebuildFromSidecar with a rebuild outstanding', () => {
+    let active: Rig | null = null;
+    afterEach(() => { active?.orch.dispose(); active = null; });
+    const STARTED = '2026-12-10T00:00:00.000Z';
+
+    // An index cut off mid-rebuild: rows in IDB, own sidecar cleared, one peer.
+    const interrupted = async (peerFullReindex: string): Promise<Rig> => {
+        const s = await boot();
+        active = s;
+        s.vault.write('a.md', 'alpha note about mountain weather patterns', 1000);
+        await s.orch.reindexAll();
+        s.fa.files.delete(jsonlPathFor(INDEX_DIR, DEVICE));
+        await s.store.setReindexJob({ id: `test:${STARTED}`, owner: DEVICE, startedAt: STARTED, total: 1, done: 0, state: 'running' });
+        await s.orch.loadReindexJob();
+        const adapter = s.fa as unknown as DataAdapter;
+        await bulkAppend(adapter, INDEX_DIR, 'peer', [{ id: 'x', mtime: 1, tiers: { q: new Int8Array(Q_BYTES).fill(1), s: 0.1 } }]);
+        await writeDeviceMeta(adapter, INDEX_DIR, { ...expectationFor(), format: SIDECAR_FORMAT, deviceId: 'peer', lastFullReindex: peerFullReindex });
+        return s;
+    };
+
+    it('keeps the partial index when the only peer predates the job', async () => {
+        const s = await interrupted('2026-12-01T00:00:00.000Z');
+        const before = (await s.store.count()).chunks;
+        expect(before).toBeGreaterThan(0);
+        expect((await s.orch.rebuildFromSidecar())?.acceptedProducers).toBe(0);
+        expect((await s.store.count()).chunks).toBe(before);
+        expect(await s.orch.peerSidecarPresent()).toBe(false);
+    });
+
+    it('keeps the index when the only compatible peer is itself mid-rebuild', async () => {
+        const s = await interrupted('2026-12-11T00:00:00.000Z');
+        await s.store.setReindexJob(null);
+        await s.orch.loadReindexJob();
+        const adapter = s.fa as unknown as DataAdapter;
+        const peer = (state: 'running' | 'paused') => writeDeviceMeta(adapter, INDEX_DIR, {
+            ...expectationFor(), format: SIDECAR_FORMAT, deviceId: 'peer', lastFullReindex: null,
+            reindexJob: { id: `peer:${STARTED}`, owner: 'peer', startedAt: STARTED, total: 100, done: 5, state },
+        });
+        await peer('paused');
+        const before = (await s.store.count()).chunks;
+        expect((await s.orch.rebuildFromSidecar())?.acceptedProducers).toBe(0);
+        expect((await s.store.count()).chunks).toBe(before);
+        expect(await s.orch.peerSidecarPresent()).toBe(false);   // paused: no heal in flight
+        await peer('running');
+        expect(await s.orch.peerSidecarPresent()).toBe(true);
+    });
+
+    it('finishing a resumed rebuild publishes the notes committed before it was cut off', async () => {
+        const s = await interrupted('2026-12-01T00:00:00.000Z');   // a.md in IDB, not in the sidecar
+        s.vault.write('b.md', 'beta note about concert setlists', 2000);
+        await s.orch.markReindexJobRunning();
+        await s.orch.reindexDelta(['b.md'], [], { embed: true });
+        expect(await s.orch.finishReindexJob()).toBe(true);
+        const { map } = await scanJsonl(s.fa as unknown as DataAdapter, [jsonlPathFor(INDEX_DIR, DEVICE)]);
+        expect([...map.keys()].sort()).toEqual((await s.store.getAllChunkIds()).sort());
+        const lines = s.fa.files.get(jsonlPathFor(INDEX_DIR, DEVICE))!.trim().split('\n');
+        expect(lines).toHaveLength(map.size);                      // b.md not published twice
+        // And a fresh device restores all of it.
+        s.orch.dispose();
+        const other = await boot({ vault: s.vault, fa: s.fa });
+        active = other;
+        await other.orch.hydrateSidecar();
+        expect((await other.store.getAllChunkIds()).sort()).toEqual([...map.keys()].sort());
+    });
+
+    it('a failed backfill keeps the job, so peers still read the sidecar as partial', async () => {
+        const s = await interrupted('2026-12-01T00:00:00.000Z');
+        await s.orch.markReindexJobRunning();
+        s.fa.writeBinary = async () => { throw new Error('disk full'); };
+        expect(await s.orch.finishReindexJob()).toBe(false);
+        expect(s.orch.getReindexJob()).not.toBeNull();
+        expect(s.errors).toContain('reindex-job-backfill');
+    });
+
+    it('keeps the paused job on disk when it does rebuild from a fresh peer', async () => {
+        const s = await interrupted('2026-12-11T00:00:00.000Z');
+        expect(await s.orch.peerSidecarPresent()).toBe(true);
+        expect((await s.orch.rebuildFromSidecar())?.acceptedProducers).toBe(1);
+        expect(await s.store.getReindexJob()).toMatchObject({ id: `test:${STARTED}`, state: 'paused' });
+    });
+});
+
+// The sidecar carries no sign bits (format 4): each device derives them from the int8 row.
+describe('stage-1 sign bits across devices', () => {
+    const rigs: Rig[] = [];
+    afterEach(() => { for (const r of rigs.splice(0)) r.orch.dispose(); });
+
+    it('the embedding device and a hydrating device store identical bits', async () => {
+        // Small negatives that round to int8 0: the case where fp32 signs would differ.
+        const embedder = fakeEmbedder();
+        const real = embedder.embedBatch.bind(embedder);
+        const raw: Float32Array[] = [];
+        embedder.embedBatch = (async (texts: string[], ...rest: []) => {
+            const r = await real(texts, ...rest);
+            const vectors = r.vectors.map((v: Float32Array) => { const o = v.map((x: number, i: number) => x + (i % 3 === 0 ? -1e-5 : i % 3 === 1 ? -0.05 : 0.05)); o[0] = 1; raw.push(o); return o; });
+            return { ...r, vectors };
+        }) as typeof embedder.embedBatch;
+        const a = await boot(undefined, embedder);
+        rigs.push(a);
+        a.vault.write('a.md', 'alpha note about mountain weather patterns', 1000);
+        a.vault.write('b.md', 'beta note about sourdough starter hydration', 1000);
+        await a.orch.reindexAll();
+
+        const b = await boot(a);
+        rigs.push(b);
+        const r = await b.orch.hydrateSidecar();
+        expect(r?.hydrated).toBeGreaterThan(0);
+
+        const [ea, ba, eb, bb] = [await a.store.listAllEmbeddings(), await a.store.listAllBinary(), await b.store.listAllEmbeddings(), await b.store.listAllBinary()];
+        expect(eb).toEqual(ea);
+        expect(bb).toEqual(ba);
+        expect(ba.packed).toEqual(ea.vecs.map(v => signBitsFromInt8(v.q)));
+        const fp32 = new Set(raw.map(v => packSignBits(v).join()));
+        expect(ba.packed.some(p => fp32.has(p.join()))).toBe(false);   // the derivation really mattered
+    });
+
+    it('a delta over an own format-3 sidecar drops the old files before it writes format 4', async () => {
+        const s = await boot();
+        rigs.push(s);
+        s.vault.write('a.md', 'alpha note about mountain weather patterns', 1000);
+        await s.orch.reindexAll();
+        const adapter = s.fa as unknown as DataAdapter;
+        const old = await listDeviceShards(adapter, INDEX_DIR, DEVICE);
+        await writeDeviceMeta(adapter, INDEX_DIR, { ...expectationFor(), format: 3, deviceId: DEVICE, lastFullReindex: null });
+        s.vault.write('b.md', 'beta note about sourdough starter hydration', 2000);
+        await s.orch.reindexDelta(['b.md'], [], { embed: true });
+
+        expect(JSON.parse(s.fa.files.get(metaPathFor(INDEX_DIR, DEVICE))!)).toMatchObject({ format: SIDECAR_FORMAT });
+        const now = await listDeviceShards(adapter, INDEX_DIR, DEVICE);
+        const lines = s.fa.files.get(jsonlPathFor(INDEX_DIR, DEVICE))!.trim().split('\n').map(l => JSON.parse(l) as { mtime: number; seq: number });
+        expect(lines.every(l => l.mtime === 2000)).toBe(true);
+        expect(now.every(x => x.size % VEC_BYTES === 0)).toBe(true);
+        for (const o of old) expect(s.fa.bins.has(shardPathFor(INDEX_DIR, DEVICE, o.seq))).toBe(false);   // names never reused
+    });
+});
+
+// Chunk ids are path-salted, so a move re-keys every chunk. The vectors are reused
+// without an embed (carryOverHydrate), and the new ids still have to reach the sidecar.
+describe('moved notes reach the sidecar', () => {
+    const rigs: Rig[] = [];
+    afterEach(() => { for (const r of rigs.splice(0)) r.orch.dispose(); });
+    const BODY = 'alpha note about mountain weather patterns';
+
+    // An indexed a.md, and a count of the texts embedded from here on.
+    const indexed = async (): Promise<{ s: Rig; embeds: () => number }> => {
+        const embedder = fakeEmbedder();
+        (embedder as unknown as { modelId: string }).modelId = pluginIdentity().modelId;   // backfillOwnSidecar checks it
+        const real = embedder.embedBatch.bind(embedder);
+        let n = 0;
+        embedder.embedBatch = (async (texts: string[], ...rest: []) => { n += texts.length; return real(texts, ...rest); }) as typeof embedder.embedBatch;
+        const s = await boot(undefined, embedder);
+        rigs.push(s);
+        s.vault.write('Inbox/a.md', BODY, 1000);
+        await s.orch.reindexAll();
+        n = 0;
+        return { s, embeds: () => n };
+    };
+    const move = (s: Rig): void => { s.vault.remove('Inbox/a.md'); s.vault.write('Notes/a.md', BODY, 1000); };
+    const published = async (s: Rig): Promise<Set<string>> =>
+        new Set((await scanJsonl(s.fa as unknown as DataAdapter, [jsonlPathFor(INDEX_DIR, DEVICE)])).map.keys());
+    const idsOf = async (s: Rig, p: string): Promise<string[]> => (await s.store.getFileRecord(p))!.chunk_ids;
+
+    it('a pure move publishes the new ids without embedding, and a fresh device restores them', async () => {
+        const { s, embeds } = await indexed();
+        const before = await idsOf(s, 'Inbox/a.md');
+        move(s);
+        const r = await s.orch.reindexDelta(['Notes/a.md'], ['Inbox/a.md'], { embed: true });
+        expect(r.carriedOver).toBe(1);
+        expect(embeds()).toBe(0);
+        const ids = await idsOf(s, 'Notes/a.md');
+        expect(ids).not.toEqual(before);
+        const pub = await published(s);
+        expect(ids.every(id => pub.has(id))).toBe(true);
+
+        const other = await boot(s);
+        rigs.push(other);
+        await other.orch.hydrateSidecar();
+        expect(await other.store.listAllEmbeddings()).toEqual(await s.store.listAllEmbeddings());
+    });
+
+    it('a move and an edit in one pass publish both', async () => {
+        const { s, embeds } = await indexed();
+        move(s);
+        s.vault.write('b.md', 'beta note about sourdough starter hydration', 2000);
+        await s.orch.reindexDelta(['Notes/a.md', 'b.md'], ['Inbox/a.md'], { embed: true });
+        expect(embeds()).toBe(1);
+        const pub = await published(s);
+        for (const id of await s.store.getAllChunkIds()) expect(pub.has(id)).toBe(true);
+    });
+
+    it('the moved ids are published even when the embed of another note throws', async () => {
+        const { s } = await indexed();
+        move(s);
+        s.vault.write('b.md', 'beta note about sourdough starter hydration', 2000);
+        (s.orch as unknown as { embedAndCommitFiles: unknown }).embedAndCommitFiles = async () => { throw new Error('engine down'); };
+        await expect(s.orch.reindexDelta(['Notes/a.md', 'b.md'], ['Inbox/a.md'], { embed: true })).rejects.toThrow('engine down');
+        const pub = await published(s);
+        for (const id of await idsOf(s, 'Notes/a.md')) expect(pub.has(id)).toBe(true);
+    });
+
+    it('backfillOwnSidecar repairs a gap once and then finds nothing', async () => {
+        const { s } = await indexed();
+        const jsonl = jsonlPathFor(INDEX_DIR, DEVICE);
+        s.fa.files.set(jsonl, '');
+        expect(await s.orch.backfillOwnSidecar()).toBeGreaterThan(0);
+        expect([...await published(s)].sort()).toEqual((await s.store.getAllChunkIds()).sort());
+        const after = s.fa.files.get(jsonl);
+        expect(await s.orch.backfillOwnSidecar()).toBe(0);
+        expect(s.fa.files.get(jsonl)).toBe(after);
+    });
+
+    it('backfillOwnSidecar publishes nothing from an index another model built', async () => {
+        const { s } = await indexed();
+        s.fa.files.set(jsonlPathFor(INDEX_DIR, DEVICE), '');
+        await s.store.setMeta({ ...await s.store.getMeta(), modelId: 'other-model' });
+        expect(await s.orch.backfillOwnSidecar()).toBe(0);
+        expect(await published(s)).toEqual(new Set());
+    });
+
+    it('backfillOwnSidecar leaves a device without its own full index alone', async () => {
+        const { s } = await indexed();
+        const adapter = s.fa as unknown as DataAdapter;
+        await writeDeviceMeta(adapter, INDEX_DIR, { ...expectationFor(), format: SIDECAR_FORMAT, deviceId: DEVICE, lastFullReindex: null });
+        s.fa.files.set(jsonlPathFor(INDEX_DIR, DEVICE), '');
+        expect(await s.orch.backfillOwnSidecar()).toBe(0);
+        expect(await published(s)).toEqual(new Set());
     });
 });

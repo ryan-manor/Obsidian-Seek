@@ -8,7 +8,7 @@ import { cleanDenseText, cleanDenseBody, extractLinkTerms, extractLinkTermsBody 
 
 describe('cleanDenseText — wikilinks render as the reader sees them', () => {
     it('keeps the ALIAS (opposite of toDisplayForm)', () => {
-        expect(cleanDenseText('met [[Alex Goel|Alex]] today')).toBe('met Alex today');
+        expect(cleanDenseText('met [[Alex Chen|Alex]] today')).toBe('met Alex today');
         expect(cleanDenseText('[[San Francisco|SF]] trip')).toBe('SF trip');
     });
 
@@ -88,9 +88,9 @@ describe('query-side parity (search.ts S0.5 dense embed)', () => {
     });
 
     it('a query carrying [[…]] / a URL cleans to the same surface form the doc side embeds', () => {
-        // doc side: cleanDenseText('met [[Alex Goel|Alex]]') === 'met Alex' — the
+        // doc side: cleanDenseText('met [[Alex Chen|Alex]]') === 'met Alex' — the
         // query must land on the same tokens or the vectors drift.
-        expect(cleanDenseText('[[Alex Goel|Alex]] 1x1')).toBe('Alex 1x1');
+        expect(cleanDenseText('[[Alex Chen|Alex]] 1x1')).toBe('Alex 1x1');
         expect(cleanDenseText('https://www.theverge.com/x review')).toBe('theverge x review');
     });
 });
@@ -109,7 +109,7 @@ describe('cleanDenseBody — fence-aware', () => {
     });
 
     it('cleans table and callout atoms', () => {
-        expect(cleanDenseBody('> [!note] see [[Alex Goel|Alex]]')).toContain('Alex');
+        expect(cleanDenseBody('> [!note] see [[Alex Chen|Alex]]')).toContain('Alex');
     });
 
     it('drops a paragraph that cleans to nothing', () => {
@@ -123,7 +123,7 @@ describe('cleanDenseBody — fence-aware', () => {
 // cleanDenseText's order, so a construct can never double-contribute.
 describe('extractLinkTerms — captures what the clean drops', () => {
     it('captures the aliased wikilink TARGET (the alias stays in the body)', () => {
-        expect(extractLinkTerms('met [[Alex Goel|Alex]] today')).toBe('Alex Goel');
+        expect(extractLinkTerms('met [[Alex Chen|Alex]] today')).toBe('Alex Chen');
         expect(extractLinkTerms('[[San Francisco|SF]] trip')).toBe('San Francisco');
     });
 

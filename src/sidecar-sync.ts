@@ -1,34 +1,23 @@
-// Sidecar hydrate/reconcile: rebuild the IndexedDB index from the vault-file
-// sidecar WITHOUT re-embedding. This is what restores search after iOS evicts
-// the IDB, and what lets a fresh device pick up another device's index.
+// Sidecar hydrate: rebuild the IndexedDB index from the vault-file sidecar without re-embedding.
+// This restores search after iOS evicts IndexedDB and lets a fresh device use another's index.
+// A function over injectable HydrateDeps, so tests need no IndexedDB or vault. SearchOrchestrator
+// supplies the real ones and runs it under its write mutex.
 //
-// The algorithm is a pure function over injectable dependencies (HydrateDeps) so
-// it can be unit-tested against fakes with no IndexedDB / vault. SearchOrchestrator
-// supplies the real deps (re-chunk the live vault, read/write the store) and runs
-// it under its write mutex; main.ts schedules it (load + idle + command).
+// Liveness: chunk_id is a deterministic path-salted content hash, so the consumer re-chunks its own
+// vault and keeps only the intersection. Cross-device deletes need no protocol.
 //
-// Liveness oracle: a chunk_id is a deterministic path-salted content hash, so the
-// consumer reproduces the producer's ids by re-chunking its own copy of the vault
-// and keeping only the intersection. A deleted note's ids match nothing and are
-// ignored — cross-device deletes need no protocol.
+// All-or-nothing per note: a partially synced note gets no file record, or computeDelta would
+// think it is fully indexed.
 //
-// All-or-nothing per note: a note is hydrated only when EVERY one of its live
-// chunks is available in the sidecar (present + bytes synced). A partially-synced
-// note is left for a model-backed embed (computeDelta will flag it) rather than
-// writing a file record that would make computeDelta think it's fully indexed.
-//
-// chunk_id reproduction (FIXED 2026-06-14): the oracle (reChunkLive /
-// dedupViaSidecar in search.ts) runs the FULL producer pipeline — chunkContent
-// THEN enforceTokenBudget — so split chunk_ids match exactly. The earlier v1
-// omitted the token-budget re-split (it needs the tokenizer), which silently
-// missed every note long enough to be split: on a long-note vault that was
-// ~the whole corpus → hydrated:0 → full on-device re-embed → iPhone jetsam.
-// The hydrate now loads the TOKENIZER ONLY (embedder.ensureTokenizer, a 25 MB file,
-// no ~250 MB model) to stay mobile-safe while reproducing ids.
+// reChunk must run the full producer pipeline, enforceTokenBudget included, or every note long
+// enough to be split misses and gets re-embedded on the phone. That needs only the tokenizer
+// (embedder.ensureTokenizer), not the model.
 
 import type { DataAdapter } from 'obsidian';
 import type { Chunk } from './types';
 import type { QuantVec } from './quant';
+import { signBitsFromInt8 } from './binary';
+import type { FileRecord } from './index-store';
 import {
     decodeRecord,
     deviceIdFromJsonlPath,
@@ -39,78 +28,68 @@ import {
     type ResolvedEntry,
 } from './sidecar';
 import { metaAccepts, readDeviceMeta, type MetaExpectation, type SidecarMeta } from './sidecar-meta';
+import { isPartialProducer } from './reindex-job';
 
-// One live note re-chunked locally: the liveness oracle's unit.
 export interface ReChunkedNote {
     notePath: string;
     mtimeMs: number;
-    chunks: Chunk[]; // each carries chunk_id
-    contentHash?: string; // cyrb53 of the raw bytes — persisted so computeDelta can skip mtime-only re-stamps
+    chunks: Chunk[];
+    contentHash?: string; // cyrb53 of the raw bytes, for the file record
 }
 
 export interface HydrateDeps {
     adapter: DataAdapter;
     indexDir: string;
-    expect: MetaExpectation; // {modelId, chunkerVersion, dim} this consumer can reproduce
-    reChunk: () => Promise<ReChunkedNote[]>; // live vault → re-chunked notes
-    existingIds: () => Promise<Set<string>>; // chunk_ids already in IDB (skip — idempotent)
-    putQuantized: (chunks: Chunk[], tiers: { q: QuantVec; bin: Uint8Array }[]) => Promise<void>;
-    putFileRecord: (rec: { note_path: string; mtimeMs: number; chunk_ids: string[]; contentHash?: string }) => Promise<void>;
-    // Version-gate refusal. Carries the producer meta (null = missing/unreadable)
-    // and this consumer's expectation so the consumer can log WHAT is stale
-    // (e.g. "chunker v3≠v4") and throttle to once per device+reason — a chunker
-    // bump otherwise refuses the same producer on every reconcile / delta flush.
+    expect: MetaExpectation; // what this consumer can reproduce
+    // May leave out a note whose chunks are all in `existing`.
+    reChunk: (existing: Set<string>) => Promise<ReChunkedNote[]>;
+    existingIds: () => Promise<Set<string>>; // chunk_ids already in IndexedDB
+    // One transaction: whole notes, each with its file record. A record written later, on its own,
+    // is lost when iOS kills the app in between, and its chunks then read as "already indexed".
+    putQuantized: (chunks: Chunk[], tiers: { q: QuantVec; bin: Uint8Array }[], files: FileRecord[]) => Promise<void>;
+    // A producer was refused by the version gate. meta is null when missing or unreadable. Called on
+    // every pass, so the consumer should throttle its logging.
     onRefusedProducer?: (deviceId: string, meta: SidecarMeta | null, expect: MetaExpectation) => void;
     log?: (msg: string, detail: unknown) => void;
-    batchSize?: number; // putQuantized batch size (default 500)
+    batchSize?: number; // chunks per putQuantized, rounded up to whole notes (default 500)
+    // Extra producer filter after the version gate: during a rebuild only producers newer than the
+    // job are eligible (reindex-job.ts). A rejected one is skipped silently: its index is valid, just
+    // older than the job.
+    acceptProducer?: (meta: SidecarMeta) => boolean;
 }
 
 export interface HydrateResult {
-    scanned: number; // sidecar live records across accepted producers
-    needed: number; // live ∩ sidecar, minus already-in-IDB (chunks)
-    hydrated: number; // chunks actually written
-    skippedPartialNotes: number; // notes skipped because a chunk's bytes weren't synced yet
+    scanned: number; // live records across accepted producers
+    needed: number; // chunks live in the vault, in the sidecar and not yet in IndexedDB
+    hydrated: number; // chunks written
+    skippedPartialNotes: number; // a chunk's bytes were missing, not synced yet or corrupt
     refusedProducers: number; // producers excluded by the version gate
     acceptedProducers: number;
-    // A refused producer is at a HIGHER chunkerVersion than this build can read — i.e.
-    // another device holds a newer index this plugin is too old to use. Distinct from
-    // refusedProducers (which also counts merely-different/older/torn producers): this is
-    // specifically "I'm behind, the user should update Seek". Drives the peer-ahead banner
-    // and the mobile grind-stop (skip the futile local re-embed).
+    // A refused producer has a higher chunkerVersion: this build is too old for its index, so the
+    // user should update Seek. Drives the peer-ahead banner and stops futile re-embeds on mobile.
     peerAhead: boolean;
-    hydratedNotePaths: string[]; // notes fully hydrated (a file record was written) — drives delta dedup
-    // Corpus dense-cosine background inherited from the freshest accepted producer
-    // (newest lastFullReindex) — the orchestrator writes it into local meta so a
-    // hydrate-only device gets display calibration. Undefined if no producer
-    // carried stats.
+    hydratedNotePaths: string[]; // notes fully hydrated; used to dedup the delta
+    // Dense-cosine background from the freshest complete producer, so a device that only hydrates
+    // gets display calibration. Undefined if no producer has one.
     bgMean?: number;
     bgStd?: number;
 }
 
-// Epoch (ms) of a producer's last full reindex, for "freshest" selection. A
-// null / absent / unparseable timestamp yields -Infinity so it sorts below every
-// real one — the choice of which producer's calibration to inherit is then a
-// well-defined max, never dependent on file-scan order.
+// Epoch (ms) of a producer's last full reindex. Missing or malformed gives -Infinity, so it
+// sorts below every real one.
 function fullReindexEpoch(m: SidecarMeta | null): number {
     const t = m?.lastFullReindex ? Date.parse(m.lastFullReindex) : NaN;
     return Number.isNaN(t) ? -Infinity : t;
 }
 
-// Rank the version-COMPATIBLE producers freshest-first (newest full reindex). Used
-// by the cross-device BM25 load (Phase 3): the consumer tries each in turn until one
-// has a loadable BM25 .gz artifact — a single "freshest" pick is NOT enough because a
-// producer can be the freshest reindexer yet have NO gz (mobile writes meta+jsonl but
-// not the artifact — emit is desktop-only), or a torn/missing/corrupt gz. metaAccepts
-// is the same gate hydrateFromSidecar uses, so a producer whose ids this device can't
-// reproduce (chunker/model/dim/format mismatch) is never trusted. SELF is eligible:
-// after an iOS eviction this device's OWN sidecar (which survives in the vault) is a
-// valid source. Freshest-by-epoch is well-defined regardless of file-scan order (a
-// null/absent timestamp sorts below every real one). Empty when the sidecar is empty
-// / all refused.
+// Compatible producers, freshest full reindex first. The BM25 load tries each in turn, because
+// the freshest may have no artifact (only desktops write it) or a torn one. This device's own
+// sidecar counts too: after an iOS eviction it is a valid source.
 export async function rankAcceptedProducers(
     adapter: DataAdapter,
     indexDir: string,
     expect: MetaExpectation,
+    opts: { completeOnly?: boolean; accept?: (meta: SidecarMeta) => boolean } = {},
 ): Promise<string[]> {
     const jsonls = await listDeviceJsonls(adapter, indexDir);
     const accepted: { dev: string; epoch: number }[] = [];
@@ -119,24 +98,19 @@ export async function rankAcceptedProducers(
         if (!dev) continue;
         const meta = await readDeviceMeta(adapter, indexDir, dev);
         if (!metaAccepts(meta, expect)) continue;
+        // completeOnly: a producer mid-rebuild holds a partial index, so skip it for corpus-global
+        // artifacts such as the BM25 snapshot.
+        if (opts.completeOnly && isPartialProducer(meta)) continue;
+        if (meta && opts.accept && !opts.accept(meta)) continue;
         accepted.push({ dev, epoch: fullReindexEpoch(meta) });
     }
-    // Freshest first; listDeviceJsonls already sorted, so equal epochs stay stable.
     accepted.sort((a, b) => b.epoch - a.epoch);
     return accepted.map(a => a.dev);
 }
 
-// Cheap, hydrate-independent peer-ahead probe: scans ONLY the producer device metas
-// (no jsonl content scan, no whole-vault reChunk) to answer "does a peer hold an index
-// at a newer chunkerVersion than this build can read?". This is the SAME predicate
-// hydrateFromSidecar computes inline (a metaAccepts-refused producer whose chunkerVersion
-// exceeds ours), factored out so the two can't drift. Why it exists: reconcileSidecarIfChanged
-// skips the expensive hydrate whenever the sidecar-dir signature is unchanged (the routine
-// app-relaunch case), and the orchestrator's _peerAhead resets to false on every new boot —
-// so without a hydrate-free way to recover the bit, the peer-ahead banner and the mobile
-// grind-stop would silently stop engaging after the first relaunch (and falsely read
-// "healthy"). An older-or-equal refused producer means WE are ahead, not peer-ahead; an
-// unreadable meta (null) is no evidence of a newer peer. Short-circuits on the first hit.
+// Does a peer hold an index at a newer chunkerVersion than this build can read? Reads metas only.
+// Same predicate as in hydrateFromSidecar; keep them in step. Needed because the hydrate is
+// skipped when the sidecar is unchanged, while the orchestrator's _peerAhead resets on every boot.
 export async function probePeerAhead(
     adapter: DataAdapter,
     indexDir: string,
@@ -156,36 +130,28 @@ export async function hydrateFromSidecar(deps: HydrateDeps): Promise<HydrateResu
     const { adapter, indexDir, expect } = deps;
     const empty: HydrateResult = { scanned: 0, needed: 0, hydrated: 0, skippedPartialNotes: 0, refusedProducers: 0, acceptedProducers: 0, peerAhead: false, hydratedNotePaths: [] };
 
-    // 1. Version gate: keep only producers this consumer can reproduce.
+    // 1. Version gate.
     const allJsonls = await listDeviceJsonls(adapter, indexDir);
-    // Early producer-file probe: producerFilesFound:0 means NO other device's
-    // sidecar has reached this device's index dir yet (the iCloud-delivery gap
-    // that strands an iPhone into a local re-embed). Logged before the version
-    // gate so "0 files synced" is distinguishable from "files present but refused".
+    // Logged before the gate, so "no files synced yet" differs from "files present but refused".
     deps.log?.('sidecar-hydrate-scan', {
         producerFilesFound: allJsonls.length,
         devices: allJsonls.map(j => deviceIdFromJsonlPath(j) ?? '?').join(',') || 'none',
     });
     const accepted: string[] = [];
     let refused = 0;
-    // A refused producer whose chunkerVersion is HIGHER than ours = a newer index we're
-    // too old to read (the user should update Seek). Tracked across the whole scan so a
-    // single ahead peer is reported even when other producers are accepted.
     let peerAhead = false;
-    // Inherit display-calibration stats from the freshest accepted producer (the
-    // one whose last full reindex is newest = most representative of the corpus).
-    // Compare by parsed epoch, NOT lexicographically: a missing/malformed/null
-    // timestamp sorts below all real ones (a stats-bearing producer with a real
-    // timestamp always wins, never just jsonl-iteration order), and mixed-width
-    // ISO strings (with/without millis) can't compare backwards.
+    // Compare by parsed epoch, not as strings: ISO strings with and without millis misorder.
     let bgSource: SidecarMeta | null = null;
+    let skippedStale = 0;
     for (const jsonl of allJsonls) {
         const dev = deviceIdFromJsonlPath(jsonl);
         if (!dev) continue;
         const meta = await readDeviceMeta(adapter, indexDir, dev);
         if (metaAccepts(meta, expect)) {
+            if (meta && deps.acceptProducer && !deps.acceptProducer(meta)) { skippedStale++; continue; }
             accepted.push(jsonl);
-            if (meta && meta.bgMean != null && meta.bgStd != null &&
+            // A producer mid-rebuild computed its background over part of the vault.
+            if (meta && !isPartialProducer(meta) && meta.bgMean != null && meta.bgStd != null &&
                 (bgSource == null || fullReindexEpoch(meta) > fullReindexEpoch(bgSource))) {
                 bgSource = meta;
             }
@@ -196,29 +162,18 @@ export async function hydrateFromSidecar(deps: HydrateDeps): Promise<HydrateResu
         }
     }
     const bg = { bgMean: bgSource?.bgMean, bgStd: bgSource?.bgStd };
+    if (skippedStale > 0) deps.log?.('sidecar-hydrate-job-filter', { skippedStale });
     if (accepted.length === 0) {
         deps.log?.('sidecar-hydrate', { ...empty, refusedProducers: refused, peerAhead });
         return { ...empty, refusedProducers: refused, peerAhead };
     }
 
-    // 2. Scan accepted producers → resolved id → location map.
+    // 2. Resolve id -> location across accepted producers.
     const scan = await scanJsonl(adapter, accepted);
 
-    // 3. Cheap pre-gate — skip the whole-vault re-chunk when the scan surfaced no
-    //    sidecar id this device is missing. chunk_id is a content hash, so an id
-    //    already in IDB already holds the exact right vector (same id ⇒ same
-    //    content ⇒ same deterministic embedding) — nothing to hydrate for it. And
-    //    step 5 only ever admits a candidate note that has a chunk in scan.map AND
-    //    NOT in `existing`, so "no id is fresh to us" PROVES "zero candidates": the
-    //    re-chunk would do whole-vault work (read + tokenize every note, on the
-    //    mobile main thread) to hydrate nothing. This collapses the common no-op
-    //    syncs — a peer re-embedding SHARED notes, a peer compacting its sidecar,
-    //    an mtime-churn re-append — all of which flip sidecarDirSignature yet add
-    //    no id new to THIS device, from a full re-chunk into a scan + a membership
-    //    test. `existing` is fetched here (before reChunk) so the gate runs first;
-    //    the candidate loop reuses it. NOTE: the empty-store eviction case never
-    //    reaches here as a no-op — an empty IDB has nothing in `existing`, so every
-    //    synced id is fresh and the full re-chunk runs (mandatory recovery).
+    // 3. Skip the whole-vault re-chunk when the sidecar has no id this device lacks. Same id means
+    //    same content, so there would be no candidate in step 5. An evicted (empty) store never
+    //    skips, since every id is then missing.
     const existing = await deps.existingIds();
     let hasFreshId = false;
     for (const id of scan.map.keys()) {
@@ -231,11 +186,10 @@ export async function hydrateFromSidecar(deps: HydrateDeps): Promise<HydrateResu
         return r;
     }
 
-    // 4. Re-chunk the live vault (the liveness oracle). `existing` already fetched above.
-    const live = await deps.reChunk();
+    // 4. Re-chunk the live vault.
+    const live = await deps.reChunk(existing);
 
-    // 5. Select candidate notes: not already fully in IDB, and every live chunk
-    //    has a resolved sidecar entry. Collect their entries for grouped reads.
+    // 5. Candidates: notes not fully indexed whose every chunk has a sidecar entry.
     interface Candidate {
         note: ReChunkedNote;
         entries: ResolvedEntry[]; // aligned with note.chunks
@@ -244,13 +198,13 @@ export async function hydrateFromSidecar(deps: HydrateDeps): Promise<HydrateResu
     let needed = 0;
     for (const note of live) {
         if (note.chunks.length === 0) continue;
-        if (note.chunks.every(c => existing.has(c.chunk_id))) continue; // already indexed
+        if (note.chunks.every(c => existing.has(c.chunk_id))) continue;
         const entries: ResolvedEntry[] = [];
         let coverable = true;
         for (const c of note.chunks) {
             const e = scan.map.get(c.chunk_id);
             if (!e) {
-                coverable = false; // not in the sidecar — leave to a model-backed embed
+                coverable = false; // not in the sidecar: needs a real embed
                 break;
             }
             entries.push(e);
@@ -265,64 +219,69 @@ export async function hydrateFromSidecar(deps: HydrateDeps): Promise<HydrateResu
         return r;
     }
 
-    // 6. Group every needed entry by (shard, seq) so each bin is read ONCE.
-    const byShard = new Map<string, ResolvedEntry[]>();
-    for (const cand of candidates) {
-        for (const e of cand.entries) {
+    // 6-7. Read and decode, grouped by shard so each is read once per round. Round 0 is each id's
+    //    winning copy; later rounds try the next device's copy for ids still undecoded: missing or
+    //    short shard, CRC or dim failure, or s=0 (a dead vector stored from a failed embed). An id
+    //    with no usable copy stays absent and step 8 skips its note.
+    const decoded = new Map<string, ReturnType<typeof decodeRecord>>(); // by chunk id
+    let round = [...new Map(candidates.flatMap(c => c.entries).map(e => [e.id, e])).values()];
+    for (let rank = 0; round.length > 0; rank++) {
+        const byShard = new Map<string, ResolvedEntry[]>();
+        for (const e of round) {
             const key = `${e.shard}.${e.seq}`;
             const arr = byShard.get(key);
             if (arr) arr.push(e);
             else byShard.set(key, [e]);
         }
-    }
-
-    // 7. Read + validate + decode into a per-entry tier cache. Out-of-range or
-    //    missing-bin entries decode to null (partial arrival) — their notes are
-    //    skipped in step 8.
-    const tierCache = new Map<string, ReturnType<typeof decodeRecord> | null>();
-    const entryKey = (e: ResolvedEntry): string => `${e.shard}.${e.seq}.${e.off}`;
-    for (const [, entries] of byShard) {
-        const first = entries[0];
-        const buf = await adapter.readBinary(shardPathFor(indexDir, first.shard, first.seq)).catch(() => null);
-        for (const e of entries) {
-            if (buf && isOffsetInRange(buf.byteLength, e.off)) {
-                // dim mismatch or CRC failure (corrupt record) → null, skip the note.
-                try { tierCache.set(entryKey(e), decodeRecord(buf, e.off, e.dim)); }
-                catch { tierCache.set(entryKey(e), null); }
-            } else tierCache.set(entryKey(e), null);
+        for (const entries of byShard.values()) {
+            const buf = await adapter.readBinary(shardPathFor(indexDir, entries[0].shard, entries[0].seq)).catch(() => null);
+            if (!buf) continue;
+            for (const e of entries) {
+                if (!isOffsetInRange(buf.byteLength, e.off)) continue;
+                try {
+                    const t = decodeRecord(buf, e.off, e.dim);
+                    if (t.s > 0) decoded.set(e.id, t);
+                } catch { /* corrupt record: try the next copy */ }
+            }
         }
+        round = round
+            .filter(e => !decoded.has(e.id))
+            .map(e => scan.map.get(e.id)?.alts?.[rank])
+            .filter((e): e is ResolvedEntry => e !== undefined);
     }
 
-    // 8. Write each fully-covered note (all-or-nothing) in batches.
+    // 8. Write each fully covered note, in batches.
     const batchSize = deps.batchSize ?? 500;
     let pendingChunks: Chunk[] = [];
     let pendingTiers: { q: QuantVec; bin: Uint8Array }[] = [];
+    let pendingFiles: FileRecord[] = [];
+    const hydratedNotePaths: string[] = [];
     const flush = async (): Promise<void> => {
         if (pendingChunks.length === 0) return;
-        await deps.putQuantized(pendingChunks, pendingTiers);
+        await deps.putQuantized(pendingChunks, pendingTiers, pendingFiles);
+        for (const f of pendingFiles) hydratedNotePaths.push(f.note_path);
         pendingChunks = [];
         pendingTiers = [];
+        pendingFiles = [];
     };
     let hydrated = 0;
     let skippedPartialNotes = 0;
-    const fileRecords: Array<{ note_path: string; mtimeMs: number; chunk_ids: string[]; contentHash?: string }> = [];
     for (const cand of candidates) {
-        const tiers = cand.entries.map(e => tierCache.get(entryKey(e)) ?? null);
+        const tiers = cand.entries.map(e => decoded.get(e.id) ?? null);
         if (tiers.some(t => t === null)) {
-            skippedPartialNotes++; // a chunk's bytes haven't synced yet — embed later, no file record
+            skippedPartialNotes++; // embedded later; no file record
             continue;
         }
         for (let i = 0; i < cand.note.chunks.length; i++) {
             const t = tiers[i]!;
             pendingChunks.push(cand.note.chunks[i]);
-            pendingTiers.push({ q: { q: t.q, s: t.s }, bin: t.sign });
+            pendingTiers.push({ q: { q: t.q, s: t.s }, bin: signBitsFromInt8(t.q) });
             hydrated++;
-            if (pendingChunks.length >= batchSize) await flush();
         }
-        fileRecords.push({ note_path: cand.note.notePath, mtimeMs: cand.note.mtimeMs, chunk_ids: cand.note.chunks.map(c => c.chunk_id), contentHash: cand.note.contentHash });
+        pendingFiles.push({ note_path: cand.note.notePath, mtimeMs: cand.note.mtimeMs, chunk_ids: cand.note.chunks.map(c => c.chunk_id), contentHash: cand.note.contentHash });
+        if (pendingChunks.length >= batchSize) await flush();
     }
     await flush();
-    for (const rec of fileRecords) await deps.putFileRecord(rec);
 
     const result: HydrateResult = {
         ...bg,
@@ -333,7 +292,7 @@ export async function hydrateFromSidecar(deps: HydrateDeps): Promise<HydrateResu
         refusedProducers: refused,
         acceptedProducers: accepted.length,
         peerAhead,
-        hydratedNotePaths: fileRecords.map(r => r.note_path),
+        hydratedNotePaths,
     };
     deps.log?.('sidecar-hydrate', result);
     return result;

@@ -1,6 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import { hybridFusion, titleMatchBoost, titlePrefixCredit, TITLE_PREFIX_CREDIT, titleFuzzyCredit, TITLE_FUZZY_CREDIT, editDistanceWithin,theoreticalNormDense, theoreticalNormBm25, browseOrder, recencyDate, computeRecencyScore, parseDateMs } from './fusion';
 
+describe('titleMatchBoost — file extensions', () => {
+    it('a .base file earns the same boost as a note of that name', () => {
+        const at = (p: string): number => titleMatchBoost('places', [{ note_path: p }], 0.25)[0];
+        expect(at('Bases/Places.base')).toBe(at('Notes/Places.md'));
+        expect(at('Bases/Places.base')).toBe(0.25);
+        expect(titleMatchBoost('base', [{ note_path: 'Bases/Places.base' }], 0.25)[0]).toBe(0);
+    });
+});
+
 describe('titleMatchBoost — token coverage (precision-scaled)', () => {
     const chunk = (note_path: string, aliases?: string[]) => ({ note_path, metadata: { aliases } });
     const B = 0.8;

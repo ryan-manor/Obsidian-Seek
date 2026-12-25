@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { packSignBits, concatPacked, scoreAsymmetric, scoreAsymmetricBranchy } from './binary';
+import { packSignBits, signBitsFromInt8, concatPacked, scoreAsymmetric, scoreAsymmetricBranchy } from './binary';
+import { quantizeInt8 } from './quant';
 
 const DIM = 384;                 // shipped granite-r2
 const BPV = (DIM + 7) >> 3;      // 48 bytes/vec
@@ -47,6 +48,28 @@ function meanPairwiseCos(vs: Float32Array[], cap = 300): number {
     }
     return acc / cnt;
 }
+
+describe('signBitsFromInt8', () => {
+    it('sets bit d (LSB first) when q[d] >= 0, so 0 reads as positive', () => {
+        expect([...signBitsFromInt8(Int8Array.of(1, -1, 0, -127, 127, -2, 3, 0, -5, 6))]).toEqual([0b11010101, 0b10]);
+    });
+
+    it('differs from the fp32 signs only where a negative component rounded to 0', () => {
+        let flips = 0;
+        for (const v of vecs(50, 5, 0.6)) {
+            const { q } = quantizeInt8(v);
+            const a = signBitsFromInt8(q), b = packSignBits(v);
+            for (let d = 0; d < DIM; d++) {
+                const bit = (x: Uint8Array): number => (x[d >> 3] >> (d & 7)) & 1;
+                if (bit(a) === bit(b)) continue;
+                flips++;
+                expect(q[d]).toBe(0);
+                expect(v[d]).toBeLessThan(0);
+            }
+        }
+        expect(flips).toBeGreaterThan(0);
+    });
+});
 
 describe('scoreAsymmetric (LUT) — parity with branchy reference', () => {
     it('produces identical scores and identical top-50 ordering', () => {

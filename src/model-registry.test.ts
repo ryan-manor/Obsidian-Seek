@@ -8,6 +8,9 @@ import type { SeekSettings } from './types';
 import {
     ACTIVE_MODEL_SPEC,
     ML97_GBQ4,
+    JINA_BUILDS,
+    MANUAL_FIRST_INDEX,
+    MODEL_REGISTRY,
     activeModelSpec,
     resolveOverrideSpec,
     shouldEvictCacheUrl,
@@ -26,7 +29,7 @@ const hfUrl = (repo: string, file = 'onnx/model_q4.onnx') =>
 describe('activeModelSpec / resolveOverrideSpec', () => {
     it('no override → shipped default spec', () => {
         expect(activeModelSpec(settings())).toBe(ACTIVE_MODEL_SPEC);
-        expect(activeModelSpec(settings()).key).toBe(ML97_GBQ4.key);
+        expect(activeModelSpec(settings())).toBe(JINA_BUILDS.bc12full);
     });
 
     it('empty / whitespace override → still the default', () => {
@@ -39,7 +42,7 @@ describe('activeModelSpec / resolveOverrideSpec', () => {
         const s = activeModelSpec(settings({ modelRepoOverride: '  acme/my-embed  ' }));
         expect(s.repo).toBe('acme/my-embed');
         expect(s.key).toBe('acme/my-embed');   // identity = override repo → drifts vs stored index
-        expect(s.dim).toBe(ML97_GBQ4.dim);      // inherits the standard layout/dim/dtype
+        expect(s.dim).toBe(ACTIVE_MODEL_SPEC.dim); // the build's stored width
         expect(s.dtype).toBe(ML97_GBQ4.dtype);
     });
 
@@ -47,6 +50,19 @@ describe('activeModelSpec / resolveOverrideSpec', () => {
         expect(resolveOverrideSpec(settings({ modelRepoOverride: 'a/b' }))!.revision).toBeNull();
         expect(resolveOverrideSpec(settings({ modelRepoOverride: 'a/b', modelRevisionOverride: 'deadbeef' }))!.revision)
             .toBe('deadbeef');
+    });
+});
+
+describe('the shipped model', () => {
+    it('downloads from its own public repo at a pinned commit', () => {
+        expect(ACTIVE_MODEL_SPEC.repo).toBe('tooape/jina-embeddings-v5-text-nano-retrieval-seek-GBQ4-ONNX');
+        expect(ACTIVE_MODEL_SPEC.key).toBe(ACTIVE_MODEL_SPEC.repo);
+        expect(ACTIVE_MODEL_SPEC.revision).toMatch(/^[0-9a-f]{40}$/);
+        expect(ACTIVE_MODEL_SPEC.weightsId).toBeTruthy();
+    });
+    it('is registered under its key, and indexes a new vault by itself', () => {
+        for (const [k, s] of Object.entries(MODEL_REGISTRY)) expect(s.key).toBe(k);
+        expect(MANUAL_FIRST_INDEX).toBe(false);
     });
 });
 

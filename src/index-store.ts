@@ -1,180 +1,101 @@
 // IndexedDB-backed index store.
 //
-// Schema (one database, five object stores):
-//   chunks      — chunk_id → Chunk (text + metadata)
-//   embeddings  — chunk_id → QuantVec {q:Int8Array(d), s:number}  ← int8 exact-rerank tier
-//   binary      — chunk_id → Uint8Array(ceil(d/8))  ← sign-bit candidate tier
-//   files       — note_path → { mtimeMs, chunk_ids }
-//   meta        — singleton config: { embeddingDim, lastIndexedAt, ... }
+// Schema (one database, seven stores):
+//   chunk_meta  chunk_id -> ChunkMeta (everything but the body)
+//   chunk_body  chunk_id -> content string
+//   embeddings  chunk_id -> QuantVec {q: Int8Array(d), s}, the exact-rerank tier (quant.ts)
+//   binary      chunk_id -> Uint8Array(ceil(d/8)), the sign-bit candidate tier (binary.ts)
+//   files       note_path -> FileRecord
+//   meta        singletons: config, reindex job, sign source
+//   bm25        packed BM25 snapshot + stamp
+// Separate stores let each search stage read only its own bytes.
 //
-// The rerank tier is int8-quantized (SQ8, see quant.ts), NOT fp32: a free 4×
-// shrink (1536 B → 388 B/vec) at ≤0.003 NDCG@10, the vectors dequant back to
-// fp32 on read inside getEmbeddingsByIds so the search pipeline is unchanged.
-//
-// Why split chunks, embeddings, and binary? The search hot path is now:
-//   1. Read ALL of `binary` once per generation (~64 KB/1k chunks, cached
-//      in memory thereafter) → score asymmetric → pick top-N candidates.
-//   2. Read int8 for ONLY those N chunk_ids via getEmbeddingsByIds() (dequant).
-// Keeping each tier in its own store means stage 1 doesn't drag rerank bytes
-// through the cursor (a full fp32-vector dequant scan, the old per-query cost)
-// and stage 2 doesn't drag chunk-body bytes (the top-K text fetch).
-//
-// IndexedDB-on-iOS gotcha (per design doc Path A §3, validated 2026-05-13):
-// never allocate a single Uint8Array > ~50 MB on iOS — jetsam kills the
-// WebView with no JS error. We write embeddings one transaction per batch
-// (~100 chunks), well under the limit even at 768d.
+// iOS: never allocate one Uint8Array over ~50 MB. The OS kills the WebView with no JS error.
 
 import type { Chunk, ChunkMeta } from './types';
-import { packSignBits } from './binary';
-import { quantizeInt8, dequantizeInt8, type QuantVec } from './quant';
+import { signBitsFromInt8 } from './binary';
+import { quantizeInt8, type QuantVec } from './quant';
+import type { PackedBm25 } from './bm25-codec';
 import { sizeOfRow, type SizingRule, type StoreSizeRow } from './index-size';
 import { ACTIVE_MODEL_SPEC } from './model-registry';
 
-// Base IDB name. IndexedDB is ORIGIN-scoped and every Obsidian vault window
-// shares the app://obsidian.md origin, so a bare constant name is ONE database
-// shared by all open vaults — vault A's reindex (deleteDatabase) nukes vault
-// B's index and force-closes B's connection via versionchange (live incident
-// 2026-06-10: Example Vault's reindex killed ACME's fresh index + every subsequent
-// ACME transaction threw "connection is closing"). The store therefore scopes
-// the name per vault: `seek-index:<appId>` (open() takes the scope; appId is
-// Obsidian's stable per-vault id — the same key it uses to vault-scope its own
-// localStorage). The legacy unscoped DB is deleted fire-and-forget on first
-// scoped open.
-//
-// The prefix is ALSO scoped by PLUGIN id (indexDbPrefix), so a second Seek build
-// installed in the same vault — e.g. a prototype with id 'seek-prototype' — gets
-// its OWN database and can't nuke/reindex the public build's index. main.ts
-// passes the prefix at onload; the shipped id 'seek' resolves to 'seek-index',
-// byte-identical to this legacy constant, so a released build never migrates.
+// IndexedDB is origin-scoped and every Obsidian vault window shares one origin, so an unscoped
+// name is one database shared by all open vaults: a reindex in one would delete the others'.
+// The full name is `<pluginId>-index:<appId>`: appId (Obsidian's stable vault id) separates
+// vaults, the plugin id separates two Seek builds in one vault. This bare name is the legacy one.
 const LEGACY_DB_NAME = 'seek-index';
 
-// The per-PLUGIN IndexedDB name prefix. `seek` → `seek-index` (== LEGACY_DB_NAME,
-// so the shipped build is unchanged); a differently-id'd build (`seek-prototype`)
-// → a separate `seek-prototype-index` database. The vault scope (`:<appId>`) is
-// appended by open(); two builds in one vault thus differ only by this prefix.
+// Per-plugin name prefix; open() appends the vault scope. 'seek' must keep mapping to
+// LEGACY_DB_NAME, or released installs would lose their index.
 export function indexDbPrefix(pluginId: string): string {
     return `${pluginId}-index`;
 }
-// DB_VERSION 2 (2026-05-14): switched embedding dim 768 -> 512 (MRL slice)
-// and model dtype q8 -> q4. The on-disk vectors are now shape-incompatible
-// with the previous schema, so the upgrade path drops chunks/embeddings/files
-// on first open. After upgrade the user sees an empty index until they run
-// "Full reindex".
-// DB_VERSION 3 (2026-05-14): chunk_id format changed from `${path}#chunk-N`
-// to a content hash (cyrb53Hex of the embedded title+content). Old IDs are
-// permanently incompatible with the new chunker output, so we drop and
-// force-reindex on upgrade — same pattern as v1→v2. See chunker.ts for the
-// design and the rearchitecture plan §Decisions.
-// DB_VERSION 4 (2026-05-19): added `binary` store for sign-bit candidate-gen
-// (see binary.ts). The fp32 store format is UNCHANGED, so this upgrade does
-// NOT drop existing data — it creates the empty binary store and lazily
-// backfills from fp32 on first open() (see backfillBinaryIfMissing). The
-// "drop on upgrade" precedent above does not apply: only the new auxiliary
-// tier needs population.
-// DB_VERSION 5 (2026-06-01): embedding model swapped EmbeddingGemma (512-d,
-// mean-pool) → granite-embedding-small-english-r2 (384-d, CLS-pool). The fp32
-// vectors AND their derived sign-bit binary projections are dim/model-
-// incompatible, so this DROPS chunks/embeddings/binary/files on upgrade —
-// same precedent as v1→v2/v2→v3. User sees an empty index until "Full reindex".
-// DB_VERSION 6 (2026-06-03): rerank tier fp32 Float32Array(d) → int8 QuantVec
-// {q,s} (SQ8, see quant.ts). The on-disk value shape changed, so the old fp32
-// records can't be read as QuantVec. In-place requantization in
-// onupgradeneeded would need async cursor read+transform on the upgrade tx
-// (fiddly + risky); instead we follow the established drop-and-reindex pattern
-// — reindex is reliable post-recycle-fix and repopulates int8 + binary in
-// lockstep via putBatch. DROPS chunks/embeddings/binary/files.
-// DB_VERSION 7 (2026-06-16): ADDITIVE — new `bm25` store holding a serialized
-// MiniSearch index (toJSON) + an analyzer/corpus stamp, so a cold start can
-// MiniSearch.loadJSON it instead of paying the ~280ms fit(). Purely a cache:
-// it's gated by the stamp and any miss falls back to fit(), so no existing
-// store is touched and no reindex is forced.
-// DB_VERSION 8 (2026-06-18): split the `chunks` store into `chunk_meta`
-// (everything except the body) + `chunk_body` (chunk_id -> content string), so
-// the resident frame can be metadata-only and the cold rebuild stops reading
-// body text (see docs/seek-scaling.md §B1). Body text physically moves stores,
-// so this is a clean DESTRUCTIVE bump (drop chunks/embeddings/binary/files; a
-// reindex repopulates both new stores + the vector tiers in lockstep via
-// putBatch) — the v4→v5 precedent, NOT a migration. The user reindexes once.
-// DB_VERSION 9 (2026-06-18): note-level frontmatter VALUES are now folded into
-// the dense embed text (token-budget.ts embedInput) AND into chunk_id
-// (chunkIdFor's denseSuffix tail, chunker.ts buildDenseSuffix). Every chunk_id
-// therefore changes, so the meta/body/embedding/binary stores (all keyed by the
-// OLD ids) and the files store (which references them) are unusable — drop them
-// and force one clean full re-embed, the v4→v5 precedent. The stamp-gated bm25
-// cache and the meta config are left in place (the bm25 stamp won't match the
-// new corpus, so it refits on its own). CHUNKER_VERSION 3→4 independently makes
-// a peer's sidecar reject pre-v9 vectors. See chunker.ts buildDenseSuffix.
-// DB_VERSION 10 (2026-06-18): lightweight cleanliness gates (shape/dedup/cap)
-// shrink the dense suffix, so chunkIdFor's tail and every chunk_id shift again —
-// same destructive drop-and-reindex as v9, paired with CHUNKER_VERSION 4→5.
-// DB_VERSION 11 (2026-06-19): chunk start_line/end_line are now RAW-FILE line
-// numbers (frontmatter included) instead of frontmatter-stripped body lines —
-// the fix for the in-note highlight + click-scroll landing inside the frontmatter
-// (and the highlight drifting to the note's first token hit) on any note with
-// frontmatter (chunker.ts return site). chunk_id is independent of line numbers,
-// so vectors are byte-identical and NOT re-embedded for correctness — but the
-// stored spans must all migrate together (the mtime-only delta would leave a
-// mixed body/file-relative index), so we force one clean rebuild here. No
-// CHUNKER_VERSION bump: ids are unchanged, peers' sidecars stay valid, and the
-// sidecar carries no line numbers (hydrate re-chunks the live file).
+// Bump on any change to stored shapes, chunk_ids or stored spans that a delta can't migrate, and
+// add the matching drop branch in onupgradeneeded: identity.ts leaves dbVersion out of its rebuild
+// gate because the upgrade itself drops the data. Purely additive stores need a bump but no drop.
 export const DB_VERSION = 11;
-// Version of the META RECORD SHAPE (the MetaConfig field set), NOT the IDB store
-// layout above. Written by every setMeta site in search.ts; carried into the
-// identity tuple (identity.ts identityFromMeta → dbVersion) but deliberately not
-// compared by identityMatches. Bump only when MetaConfig's field semantics change.
+// Version of the MetaConfig record shape, not of the IDB layout. Carried into the identity tuple
+// but not compared (identity.ts). Bump only when MetaConfig's field semantics change.
 export const META_SCHEMA_VERSION = 2;
-// Thrown by requireDb when the connection is null (closed by onunload, or by an
-// onversionchange from another window/instance deleting the DB). Exported so the
-// indexer's per-file commit catch can recognize it and abort the WHOLE pass fast,
-// instead of logging one identical error per remaining file (the reindex storm).
+// Thrown by requireDb after the connection was closed (unload, or a versionchange from another
+// window). The indexer matches it to abort the whole pass instead of failing file by file.
 export const STORE_NOT_OPENED = 'IndexStore not opened';
-// Recognize the closed-store error. IndexedDB hands back a plain Error, so this is a
-// message match — kept in ONE place (next to the thrower) so the indexer's "abort the
-// whole pass on a closed store" check can't drift from requireDb's wording.
 export function isStoreClosedError(e: unknown): boolean {
     return e instanceof Error && e.message === STORE_NOT_OPENED;
 }
-// Recognize the browser's storage-quota error (disk/IDB quota exhausted). IndexedDB
-// surfaces it as a DOMException named 'QuotaExceededError' on the failed write.
-// Matched by name, not instanceof: the error may originate in another realm
-// (iframe/worker), where instanceof DOMException is false for the same error.
+// Storage quota exhausted. Matched by name, not instanceof: the error can come from another realm.
 export function isQuotaError(e: unknown): boolean {
     return typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'QuotaExceededError';
 }
-const STORE_CHUNKS = 'chunks';        // legacy (pre-v8) — only deleted on upgrade now
-const STORE_CHUNK_META = 'chunk_meta'; // v8: Chunk minus `content`, keyed by chunk_id
-const STORE_CHUNK_BODY = 'chunk_body'; // v8: chunk_id -> content string (out-of-line)
+// iOS suspending the app aborts every open transaction in WebKit's storage process
+// (NetworkStorageManager::suspend -> UniqueIDBDatabase::abortActiveTransactions; WebKit bug 202705,
+// open). Requests of ours still on their way then fail with one of these. The connection is fine:
+// WebKit's advice is to run the transaction again.
+export function isSuspendAbort(e: unknown): boolean {
+    const m = String((e as { message?: unknown } | null)?.message ?? '');
+    return /without an in-progress transaction|aborted while its process was suspended|commit transaction that is not running/i.test(m);
+}
+const SUSPEND_RETRY_MS = [50, 300, 1500];   // timers freeze with the app, so these run after it wakes
+async function rerunAfterSuspend<T>(op: () => Promise<T>): Promise<T> {
+    for (let i = 0; ; i++) {
+        try { return await op(); } catch (e) {
+            if (i >= SUSPEND_RETRY_MS.length || !isSuspendAbort(e)) throw e;
+            await new Promise(ok => setTimeout(ok, SUSPEND_RETRY_MS[i]));
+        }
+    }
+}
+const STORE_CHUNKS = 'chunks';        // legacy (pre-v8), only deleted on upgrade
+const STORE_CHUNK_META = 'chunk_meta'; // Chunk minus `content`
+const STORE_CHUNK_BODY = 'chunk_body';
 const STORE_EMBEDDINGS = 'embeddings';
 const STORE_BINARY = 'binary';
 const STORE_FILES = 'files';
 const STORE_META = 'meta';
+const REINDEX_JOB_KEY = 'reindexJob';
+const SIGN_SOURCE_KEY = 'signSource';   // meta store; present = every `binary` row comes from its int8 row
+const SIGN_SOURCE = 'int8';
 const STORE_BM25 = 'bm25';
 
 const META_KEY = 'config';
 const BM25_KEY = 'index';
+const BM25_PUBLISHED_KEY = 'published';
 
-// A persisted MiniSearch index: the toJSON string + an opaque stamp the caller
-// (search.ts) uses to decide whether the blob is loadable for the live corpus +
-// analyzer. The store treats `stamp` as opaque — it neither builds nor validates it.
+// `stamp` is opaque here; search.ts uses it to decide whether the snapshot fits the live corpus
+// and analyzer. Records from old builds carry `json` instead of `packed` and fail the stamp check.
 export interface Bm25Record {
-    json: string;
+    packed?: PackedBm25;
     stamp: unknown;
 }
 
-// One store's records captured for embed-free compaction (see `compact`). `key`
-// is the primary key; `inlineKey` records whether the store derives its key from
-// the value (chunk_meta→chunk_id, files→note_path) — those re-`put` WITHOUT an
-// explicit key, while out-of-line stores (embeddings/binary/body/meta/bm25) must
-// pass it back.
+// One store's records, captured by compact(). inlineKey: the store takes its key from the value
+// (keyPath), so records are put back without an explicit key.
 export interface StoreSnapshot {
     store: string;
     inlineKey: boolean;
     records: { key: IDBValidKey; value: unknown }[];
 }
 
-// A single re-`put` operation: `key` present ⇒ out-of-line store (pass it);
-// absent ⇒ in-line store (the value carries its own key, and passing one would
-// throw DataError). Pure so the key-mode branching is unit-testable without IDB.
+// One re-put. `key` is absent for in-line stores, where passing one throws DataError.
 export interface RestoreOp { store: string; value: unknown; key?: IDBValidKey }
 export function planRestoreOps(snapshot: StoreSnapshot[]): RestoreOp[] {
     const ops: RestoreOp[] = [];
@@ -188,8 +109,7 @@ export function planRestoreOps(snapshot: StoreSnapshot[]): RestoreOp[] {
     return ops;
 }
 
-// The stores compaction snapshots + rewrites, with their key mode. Order is the
-// write-back order; chunk_meta/files are in-line-keyed (keyPath), the rest aren't.
+// In write-back order.
 const COMPACTION_STORES: { store: string; inlineKey: boolean }[] = [
     { store: STORE_CHUNK_META, inlineKey: true },
     { store: STORE_CHUNK_BODY, inlineKey: false },
@@ -204,53 +124,29 @@ export interface FileRecord {
     note_path: string;
     mtimeMs: number;
     chunk_ids: string[];
-    // cyrb53 of the file's raw bytes, written by every embed/hydrate commit.
-    // computeDelta uses it to tell a real edit from a mtime-only re-stamp (iCloud
-    // re-writes a synced file's mtime without touching its bytes — on iOS that
-    // otherwise re-embeds identical content every couple seconds). Optional:
-    // records written before this field shipped lack it and fall back to the
-    // mtime-only path, which backfills the hash on their next re-embed.
+    // cyrb53 of the file's raw bytes. Tells a real edit from an mtime-only re-stamp: iCloud
+    // re-stamps synced files without changing them. Records without it re-embed on an mtime change.
     contentHash?: string;
-    // ── Embed-failure quarantine (issue #4) ─────────────────────────────────
-    // Set when ≥1 of this file's chunks DETERMINISTICALLY failed to embed: the
-    // failure survived the batch retry AND a solo retry, each behind a fresh-
-    // device recycle. The record commits the chunks that DID embed and pins the
-    // file 'clean' for classifyFileDelta — without it the file has no record,
-    // every computeDelta reports it dirty, and each retry costs two iframe
-    // teardowns + ~250 MB model reloads on every reconcile poll while wedging
-    // reconcileIdentityInPlace in 'drained' (the identity never stamps).
-    // The quarantine lifts when: the content changes (contentHash mismatch), a
-    // full reindex runs (records nuked), a peer's sidecar fully covers the file
-    // (hydrate overwrites this record — hydrate keys candidacy on missing
-    // chunk_ids, so a partial file stays eligible), or the plugin version
-    // advances (rule in classifyFileDelta: one retry per release, so a shipped
-    // embed-path fix un-quarantines the fleet automatically).
-    embedFailedChunks?: number;      // how many chunks are missing from chunk_ids
+    // Embed-failure quarantine: set when some chunks still failed after a batch retry and a solo
+    // retry. The record commits the chunks that did embed and keeps the file 'clean'; without it
+    // every reconcile would retry the file, reload the model twice and never stamp the identity.
+    // Lifted by a content change, a full reindex, a peer sidecar that covers the file, or a new
+    // plugin version (classifyFileDelta).
+    embedFailedChunks?: number;      // chunks missing from chunk_ids
     embedFailPluginVersion?: string; // build that recorded the failure
 }
 
-// Referential-integrity orphan finder: chunk_ids present in the index but
-// referenced by NO FILES record. Orphans are a file's chunks left behind when its
-// record was overwritten (hydrate / applyDelta replacing a changed note's ids) or
-// its delete event was missed; they sit in chunk_meta, so they can surface stale
-// content until removed. Pure set difference, input-order-stable for deterministic
-// batching; the sweep (search.ts sweepOrphanChunks) deletes the result.
+// Chunk ids no FILES record references: left behind when a record was overwritten or a delete
+// event was missed. They can still surface in search until search.ts sweepOrphanChunks runs.
 export function findOrphanChunkIds(allChunkIds: string[], referenced: ReadonlySet<string>): string[] {
     return allChunkIds.filter(id => !referenced.has(id));
 }
 
-// Pure per-file delta classification — the single source of truth for the
-// "is this file dirty?" rule, exported so it can be unit-tested without an
-// IndexStore or Vault. computeDelta consults it twice: once on cheap metadata
-// (mtime), and again with the freshly-hashed bytes only when the first call
-// asks for them ('check-bytes'). This two-phase shape keeps the (potentially
-// vault-wide) content read OFF every clean file while still distinguishing a
-// real edit from an iCloud mtime-only re-stamp.
-//   'dirty'       — (re)embed: never indexed, no stored hash (legacy → backfill),
-//                   or the bytes changed.
-//   'clean'       — up to date; skip.
-//   'check-bytes' — mtime moved on a hash-bearing record; the caller must read
-//                   the bytes, hash them, and re-call with `liveHash`.
+// The one rule for "is this file dirty?". Called first with only the mtime, then again with the
+// hash if the answer was 'check-bytes', so clean files are never read.
+//   'dirty'       (re)embed: never indexed, no stored hash, or the bytes changed
+//   'clean'       up to date
+//   'check-bytes' the mtime moved: hash the bytes and call again with liveHash
 export type DeltaDecision = 'dirty' | 'clean' | 'check-bytes';
 export function classifyFileDelta(
     prev: Pick<FileRecord, 'mtimeMs' | 'contentHash' | 'embedFailPluginVersion'> | undefined,
@@ -258,22 +154,15 @@ export function classifyFileDelta(
     liveHash?: string,
     livePluginVersion?: string,
 ): DeltaDecision {
-    if (prev === undefined) return 'dirty';            // never indexed
-    // Embed-failure quarantine, retry-per-release: a record quarantined by a
-    // DIFFERENT build is dirty regardless of mtime/hash — the new build may have
-    // fixed the embed path, and one attempt per release is bounded. Same-build
-    // quarantine falls through to the normal rules, where the unchanged
-    // mtime/hash reads 'clean' (that IS the quarantine: no retry churn).
+    if (prev === undefined) return 'dirty';
+    // A file quarantined by a different build gets one retry, since that build may have fixed the
+    // embed path. Quarantined by this build: the unchanged mtime or hash below reads 'clean'.
     if (prev.embedFailPluginVersion !== undefined && livePluginVersion !== undefined
         && prev.embedFailPluginVersion !== livePluginVersion) return 'dirty';
-    // Strict equality, not <=: an mtime REGRESSION (file restored from backup /
-    // iCloud conflict resolved to the older copy) carries different bytes behind
-    // an older stamp — '<=' classified it clean and the index served the phantom
-    // newer content forever. Regression now takes the same hash check as an
-    // advance; genuine clock skew with identical bytes still resolves clean.
-    if (liveMtime === prev.mtimeMs) return 'clean';    // mtime unchanged
-    if (prev.contentHash === undefined) return 'dirty'; // legacy record → re-embed backfills the hash
-    if (liveHash === undefined) return 'check-bytes';  // need the bytes to decide
+    // Not <=: a file restored from backup has different bytes behind an older mtime.
+    if (liveMtime === prev.mtimeMs) return 'clean';
+    if (prev.contentHash === undefined) return 'dirty'; // legacy record: re-embedding stores the hash
+    if (liveHash === undefined) return 'check-bytes';
     return liveHash === prev.contentHash ? 'clean' : 'dirty';
 }
 
@@ -281,38 +170,23 @@ export interface MetaConfig {
     embeddingDim: number;
     lastIndexedAt: string | null;
     schemaVersion: number;
-    // Embedding model that produced the stored vectors. Optional — indexes
-    // written before 2026-06-10 lack it (they are all english-r2). Used by
-    // main.ts to surface "settings model ≠ index model → reindex needed";
-    // never read in ranking.
+    // Model that produced the stored vectors. Absent on old indexes (all english-r2).
     modelId?: string;
-    // ── Index version identity (2026-06-20) ───────────────────────────────────
-    // The build fingerprint the stored vectors + chunk_ids were produced under.
-    // Optional — indexes written before this date lack them, so identityMatches
-    // (identity.ts) reads them as a version mismatch and routes the index through
-    // a one-time rebuild. Stamped ONLY by a full reindex / rebuild-from-sidecar;
-    // a delta carries the prior values forward, because only a full rebuild may
-    // honestly claim a new identity (mirrors how modelId/bgMean are preserved on
-    // an incremental). See identity.ts for which fields gate a rebuild and why
-    // analyzerVersion + dbVersion are deliberately excluded from that gate.
+    // The build the vectors and chunk_ids were produced under. Absent reads as a mismatch. Only a
+    // full reindex or a rebuild from sidecar may stamp new values; a delta carries the old ones
+    // forward. See identity.ts for which fields force a rebuild.
     chunkerVersion?: number;
     analyzerVersion?: string;
     revision?: string | null;
-    // Corpus dense-cosine background (see dense-stats.ts). Drive the
-    // corpus-AGNOSTIC display calibration + answerability gate: z = (cos − bgMean)
-    // / bgStd is unitless and transfers across vaults/encoders. Computed at FULL
-    // reindex only; a delta carries them forward (coarse corpus globals a few
-    // changed files barely move). Absent ⇒ calibration off (corpus below
-    // MIN_BG_SAMPLE, or an index built before these fields existed). NOT a
-    // ranking input — folding them into fusion measured −0.0135 nDCG@10.
+    // Non-default chunking the index was built with (para-chunks.ts chunkingProfile); absent = default.
+    chunking?: string;
+    // Corpus dense-cosine background (dense-stats.ts) for display calibration and the
+    // answerability gate: z = (cos - bgMean) / bgStd. Computed at full reindex, carried by deltas.
+    // Absent = calibration off. Not a ranking input: fusing it lowers ranking quality.
     bgMean?: number;
     bgStd?: number;
 }
 
-// Delete an IndexedDB database, resolving when it is gone. Extracted verbatim from
-// nukeDatabase so the VersionError-recovery branch in openDb can reuse the exact
-// same block-guard semantics. window.setTimeout/clearTimeout (popout-window safe);
-// the node test env gets `window` from the vitest setup shim (test-setup.ts).
 function deleteDbWithBlockGuard(dbName: string): Promise<void> {
     return new Promise<void>((resolve, reject) => {
         const req = indexedDB.deleteDatabase(dbName);
@@ -326,8 +200,7 @@ function deleteDbWithBlockGuard(dbName: string): Promise<void> {
             reject(req.error ?? new Error(`deleteDatabase(${dbName}) failed`));
         };
         req.onblocked = () => {
-            // Don't reject immediately — another tab/instance may close shortly.
-            // Wait a generous interval, then fail with an actionable message.
+            // Another window may close shortly, so wait before failing.
             console.warn('[seek] deleteDatabase blocked — waiting up to 10 s for other connections to close');
             blockedTimer = window.setTimeout(() => {
                 reject(new Error(
@@ -339,23 +212,15 @@ function deleteDbWithBlockGuard(dbName: string): Promise<void> {
     });
 }
 
-// allowRecovery: on a VersionError (the stored DB was built by a NEWER Seek with a
-// higher DB_VERSION — the documented deploy-downgrade brick, seek-deploy-branch-gotcha)
-// nuke the index and reopen empty instead of letting the rejection escape onload and
-// brick plugin load. Bounded to ONE retry; the recursive reopen passes
-// allowRecovery=false so a persistent error can't loop.
-// Exported for open-recovery.test.ts — the VersionError-recovery path is only
-// reachable with allowRecovery=true (IndexStore.open's default), so the test drives
-// openDb directly rather than through all of open()'s post-connection setup.
+// allowRecovery: on a VersionError (the database was built by a newer Seek) delete the index and
+// reopen empty, instead of failing plugin load. One retry only. Exported for tests.
 export function openDb(dbName: string, allowRecovery = true): Promise<IDBDatabase> {
     return new Promise((resolve, reject) => {
         const req = indexedDB.open(dbName, DB_VERSION);
         req.onerror = () => {
             const err = req.error;
             if (allowRecovery && err instanceof DOMException && err.name === 'VersionError') {
-                // Per seek-schema-bump-nuke-ok: drop + reopen; the empty-index path
-                // triggers the normal first-run reindex. Match on .name only — never
-                // the message, which is locale/engine-dependent.
+                // Match on .name only: the message depends on locale and engine.
                 console.warn(`[seek] ${dbName} was built by a newer Seek — rebuilding the index`);
                 deleteDbWithBlockGuard(dbName).then(
                     () => resolve(openDb(dbName, /*allowRecovery*/ false)),
@@ -367,9 +232,7 @@ export function openDb(dbName: string, allowRecovery = true): Promise<IDBDatabas
         };
         req.onsuccess = () => {
             const db = req.result;
-            // If another window opens the DB with a higher version, the spec
-            // dispatches versionchange and won't proceed until we close. The
-            // alternative (ignoring it) deadlocks the schema upgrade.
+            // Another window is upgrading or deleting the DB; it is blocked until we close.
             db.onversionchange = () => {
                 console.warn('[seek] versionchange received — closing connection to allow schema upgrade');
                 db.close();
@@ -380,33 +243,14 @@ export function openDb(dbName: string, allowRecovery = true): Promise<IDBDatabas
             const db = req.result;
             const oldVersion = event.oldVersion;
 
-            // v1 -> v2: vector format changed (768d Q8 -> 512d Q4). Existing
-            // chunks + embeddings + files records are incompatible with the
-            // new runtime, so drop them. Meta is preserved if present so the
-            // upgrade can read the prior config for telemetry; setMeta will
-            // overwrite it with the new dim on next reindex.
-            //
-            // v2 -> v3: chunk_id format changed from path-coupled to content
-            // hash. The chunk store's primary key is chunk_id, so the entire
-            // store is keyed by the old format and unusable. Same drop pattern.
+            // Old vector format and path-based chunk_ids. meta is kept in every branch here.
             if (oldVersion > 0 && oldVersion < 3) {
                 if (db.objectStoreNames.contains(STORE_CHUNKS)) db.deleteObjectStore(STORE_CHUNKS);
                 if (db.objectStoreNames.contains(STORE_EMBEDDINGS)) db.deleteObjectStore(STORE_EMBEDDINGS);
                 if (db.objectStoreNames.contains(STORE_FILES)) db.deleteObjectStore(STORE_FILES);
             }
-            // v3 -> v4: ADDITIVE only. Don't touch existing stores; just
-            // create the new STORE_BINARY. Backfill happens after open().
 
-            // v4 -> v5: embedding model swap Gemma(512d,mean) -> granite-r2(384d,CLS).
-            // fp32 vectors are dim-incompatible and the binary store is derived from
-            // them, so drop both plus chunks+files to force a clean full reindex.
-            // Meta is preserved for telemetry; setMeta overwrites it on reindex.
-            //
-            // v5 -> v6: rerank tier value shape fp32 Float32Array -> int8 QuantVec.
-            // Old embedding records are unreadable as the new shape; binary is
-            // re-derived in lockstep at reindex. Same drop set as v4->v5. The
-            // `< 6` upper bound makes this branch fire for any pre-v6 origin
-            // (so a v4 user upgrading straight to v6 still gets a clean drop).
+            // Vectors from another model or in fp32. Any origin from v3 to v5 lands here.
             if (oldVersion >= 3 && oldVersion < 6) {
                 if (db.objectStoreNames.contains(STORE_CHUNKS)) db.deleteObjectStore(STORE_CHUNKS);
                 if (db.objectStoreNames.contains(STORE_EMBEDDINGS)) db.deleteObjectStore(STORE_EMBEDDINGS);
@@ -414,12 +258,7 @@ export function openDb(dbName: string, allowRecovery = true): Promise<IDBDatabas
                 if (db.objectStoreNames.contains(STORE_FILES)) db.deleteObjectStore(STORE_FILES);
             }
 
-            // v6/v7 -> v8: split `chunks` into `chunk_meta` + `chunk_body`. Body
-            // text moves stores, so the old `chunks` records are unusable as-is;
-            // drop the data stores and force a reindex (chunk_meta/chunk_body +
-            // embeddings/binary repopulate in lockstep via putBatch). Origins <6
-            // are already dropped by the branches above — this covers the v6/v7
-            // gap. The legacy `chunks` store is removed and never recreated.
+            // Pre-split `chunks` store.
             if (oldVersion >= 6 && oldVersion < 8) {
                 if (db.objectStoreNames.contains(STORE_CHUNKS)) db.deleteObjectStore(STORE_CHUNKS);
                 if (db.objectStoreNames.contains(STORE_EMBEDDINGS)) db.deleteObjectStore(STORE_EMBEDDINGS);
@@ -427,12 +266,7 @@ export function openDb(dbName: string, allowRecovery = true): Promise<IDBDatabas
                 if (db.objectStoreNames.contains(STORE_FILES)) db.deleteObjectStore(STORE_FILES);
             }
 
-            // v8 -> v9: frontmatter values folded into the dense embed text +
-            // chunk_id (chunker.ts buildDenseSuffix), so every chunk_id changes.
-            // The v8 data stores are keyed by the old ids; drop them (the recreate
-            // block below remakes them empty) to force one clean full re-embed.
-            // bm25 (stamp-gated cache) + meta (telemetry) are intentionally kept,
-            // exactly as the v6->v8 branch keeps them.
+            // Stores keyed by old chunk_ids. bm25 is kept: its stamp gates it.
             if (oldVersion >= 8 && oldVersion < 9) {
                 if (db.objectStoreNames.contains(STORE_CHUNK_META)) db.deleteObjectStore(STORE_CHUNK_META);
                 if (db.objectStoreNames.contains(STORE_CHUNK_BODY)) db.deleteObjectStore(STORE_CHUNK_BODY);
@@ -441,16 +275,8 @@ export function openDb(dbName: string, allowRecovery = true): Promise<IDBDatabas
                 if (db.objectStoreNames.contains(STORE_FILES)) db.deleteObjectStore(STORE_FILES);
             }
 
-            // v9 -> v10 (suffix cleanliness gates -> id shift) and v10 -> v11
-            // (start_line/end_line move to raw-file coordinates: an mtime-only
-            // delta would leave a mixed body/file-relative index) BOTH document a
-            // forced clean rebuild in the DB_VERSION history above — but until
-            // 2026-07-02 (audit R2 #7) NO code implemented it: a v9/v10 origin
-            // carried its stale stores straight through, and identity.ts
-            // deliberately excludes dbVersion from the re-embed gate on the
-            // strength of exactly this promise. Same drop set as v8->v9
-            // (bm25 stamp-gated + meta kept). One range branch covers both hops,
-            // mirroring the `< 6` pattern.
+            // v9: chunk_ids changed. v10: start_line / end_line became raw-file lines, and a delta
+            // keyed on mtime would leave a mix of both. bm25 is kept: its stamp gates it.
             if (oldVersion >= 9 && oldVersion < 11) {
                 if (db.objectStoreNames.contains(STORE_CHUNK_META)) db.deleteObjectStore(STORE_CHUNK_META);
                 if (db.objectStoreNames.contains(STORE_CHUNK_BODY)) db.deleteObjectStore(STORE_CHUNK_BODY);
@@ -459,9 +285,7 @@ export function openDb(dbName: string, allowRecovery = true): Promise<IDBDatabas
                 if (db.objectStoreNames.contains(STORE_FILES)) db.deleteObjectStore(STORE_FILES);
             }
 
-            // v8: metadata and body live in separate stores. The legacy `chunks`
-            // store is intentionally NOT recreated (it's dropped above for every
-            // pre-v8 origin and absent on a fresh install).
+            // The legacy `chunks` store is never recreated.
             if (!db.objectStoreNames.contains(STORE_CHUNK_META)) {
                 db.createObjectStore(STORE_CHUNK_META, { keyPath: 'chunk_id' });
             }
@@ -478,10 +302,9 @@ export function openDb(dbName: string, allowRecovery = true): Promise<IDBDatabas
                 db.createObjectStore(STORE_FILES, { keyPath: 'note_path' });
             }
             if (!db.objectStoreNames.contains(STORE_META)) {
-                db.createObjectStore(STORE_META);
+                // A new DB only ever gets int8-derived sign bits: no repack to do.
+                db.createObjectStore(STORE_META).put(SIGN_SOURCE, SIGN_SOURCE_KEY);
             }
-            // v6 -> v7: ADDITIVE — persisted BM25 index cache (gated by stamp,
-            // fit() fallback on any miss, so no data drop / reindex).
             if (!db.objectStoreNames.contains(STORE_BM25)) {
                 db.createObjectStore(STORE_BM25);
             }
@@ -492,7 +315,8 @@ export function openDb(dbName: string, allowRecovery = true): Promise<IDBDatabas
 function awaitTx(tx: IDBTransaction): Promise<void> {
     return new Promise((resolve, reject) => {
         tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error ?? new Error('transaction failed'));
+        // A failing request bubbles up here before tx.error is set, so take the request's own error.
+        tx.onerror = ev => reject((ev.target as IDBRequest | null)?.error ?? tx.error ?? new Error('transaction failed'));
         tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
     });
 }
@@ -504,13 +328,9 @@ function awaitRequest<T>(req: IDBRequest<T>): Promise<T> {
     });
 }
 
-// Shared cursor-jump collector: walk `store` once, seeking to each wanted key
-// via continue(key) in sorted order, decoding only the rows we want into a Map.
-// chunk_ids are uniform content hashes, so the [min,max] of a candidate set
-// spans almost the whole keyspace — a bounded-range cursor would read most of
-// the store on every call; key-by-key seeking reads only the ~N wanted rows.
-// The cheap shape on mobile WKWebView IDB. Shared by getEmbeddingsByIds
-// (stage-2 vectors) and getBodiesByIds/getBodiesMap (lazy body text).
+// Walk `store` once, seeking to each wanted key in sorted order. Chunk ids are uniform hashes, so
+// a bounded key range would read almost the whole store. For whole-corpus reads (getBodiesMap);
+// per-query reads use collectByGets.
 function collectByKeyJump<T>(
     store: IDBObjectStore,
     ids: string[],
@@ -534,15 +354,56 @@ function collectByKeyJump<T>(
                 i++;
                 if (i >= sorted.length) { resolve(found); return; }
             }
-            c.continue(sorted[i]);   // jump straight to the next wanted key
+            c.continue(sorted[i]);
         };
         cursor.onerror = () => reject(cursor.error ?? new Error('cursor read failed'));
     });
 }
 
-// Project a Chunk to its metadata (everything except the body) for the
-// chunk_meta store; the body is stored separately in chunk_body. The rest-
-// capture tracks Chunk automatically as fields are added.
+// Whole-store read in key order. Pages of getAllKeys + getAll, never a cursor: each cursor step is
+// a round trip to the storage process, which is slow in WebKit. Pages keep one reply to a few MB.
+const READ_PAGE_ROWS = 4096;
+const BULK_BODY_MIN = 512;   // getBodiesMap: below this, always seek row by row
+function readAllRows(store: IDBObjectStore, fn: (key: string, value: unknown) => void, page = READ_PAGE_ROWS): Promise<void> {
+    return new Promise((resolve, reject) => {
+        const next = (range: IDBKeyRange | null): void => {
+            // Keys first: requests complete in order, so they are there when the values land.
+            const keysReq = store.getAllKeys(range, page);
+            const valsReq = store.getAll(range, page);
+            keysReq.onerror = () => reject(keysReq.error ?? new Error('bulk read failed'));
+            valsReq.onerror = () => reject(valsReq.error ?? new Error('bulk read failed'));
+            valsReq.onsuccess = () => {
+                const keys = keysReq.result, vals = valsReq.result as unknown[];
+                try {
+                    for (let i = 0; i < keys.length; i++) fn(String(keys[i]), vals[i]);
+                    if (keys.length < page) resolve();
+                    else next(IDBKeyRange.lowerBound(keys[keys.length - 1], true));
+                } catch (e) { reject(e instanceof Error ? e : new Error(String(e))); }
+            };
+        };
+        next(null);
+    });
+}
+
+// One get() per id, all issued up front, aligned to the input order (missing = null). Faster than a
+// cursor for per-query reads because the requests queue up in the storage process. One shared
+// countdown, not a promise per row, which is measurably slower in WebKit.
+function collectByGets(store: IDBObjectStore, ids: string[]): Promise<Array<unknown>> {
+    return new Promise((resolve, reject) => {
+        const out = new Array<unknown>(ids.length).fill(null);
+        let left = ids.length;
+        if (left === 0) { resolve(out); return; }
+        ids.forEach((id, i) => {
+            const req = store.get(id);
+            req.onsuccess = () => {
+                out[i] = req.result ?? null;
+                if (--left === 0) resolve(out);
+            };
+            req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
+        });
+    });
+}
+
 export function stripContent(c: Chunk): ChunkMeta {
     const { content, ...meta } = c;
     void content;
@@ -551,9 +412,7 @@ export function stripContent(c: Chunk): ChunkMeta {
 
 export class IndexStore {
     private db: IDBDatabase | null = null;
-    // Resolved per-vault DB name. Set on the first open(scope) — main.ts
-    // passes the vault's appId at onload — and reused by every later
-    // scope-less open() (the reset path in search.ts reindexAll).
+    // Set by the first open(scope); later scope-less open() calls reuse it.
     private _dbName: string = LEGACY_DB_NAME;
     private legacyCleanupDone = false;
 
@@ -562,24 +421,16 @@ export class IndexStore {
     async open(scope?: string, dbPrefix: string = LEGACY_DB_NAME): Promise<void> {
         if (scope) this._dbName = `${dbPrefix}:${scope}`;
         this.db = await openDb(this._dbName);
-        // GAP-3: openDb's onversionchange closes the connection on a cross-window
-        // schema upgrade but leaves this.db pointing at the now-closed handle, so
-        // every later op throws an opaque InvalidStateError. Re-wire it to also drop
-        // the reference → requireDb fails cleanly ("not opened"), and a later open()
-        // can rebuild. (The IndexCoordinator mutex serializes Seek's OWN writes, not
-        // another vault window's versionchange.)
+        // openDb's handler closes the connection but leaves this.db pointing at it. Drop the reference
+        // too, so requireDb fails cleanly and a later open() can rebuild.
         const opened = this.db;
         opened.onversionchange = () => {
             console.warn('[seek] versionchange received — closing + dropping connection');
             opened.close();
             if (this.db === opened) this.db = null;
         };
-        // One-time legacy cleanup: THIS build's pre-scoping shared DB (the bare,
-        // appId-less prefix). Targets dbPrefix — not a hardcoded literal — so a
-        // differently-id'd build only ever deletes its OWN bare legacy, never
-        // another build's scoped DB. Fire-and-forget — if another window (old
-        // build) still holds it, the delete stays pending until that window
-        // closes; nothing here waits on it.
+        // Delete this build's own unscoped legacy DB: dbPrefix, never a literal, or it could delete
+        // another build's. Not awaited: it stays pending while an old window holds the DB open.
         if (!this.legacyCleanupDone && this._dbName !== dbPrefix) {
             this.legacyCleanupDone = true;
             try { indexedDB.deleteDatabase(dbPrefix); } catch { /* best-effort */ }
@@ -602,9 +453,7 @@ export class IndexStore {
         const store = tx.objectStore(STORE_META);
         const existing = await awaitRequest(store.get(META_KEY)) as MetaConfig | undefined;
         if (existing) return existing;
-        // Fabricated default for an empty store — META_SCHEMA_VERSION, not
-        // DB_VERSION: the two are different version spaces (record shape vs IDB
-        // layout) and the written metas all carry META_SCHEMA_VERSION.
+        // META_SCHEMA_VERSION, not DB_VERSION: record shape and IDB layout are versioned apart.
         return { embeddingDim: ACTIVE_MODEL_SPEC.dim, lastIndexedAt: null, schemaVersion: META_SCHEMA_VERSION };
     }
 
@@ -615,18 +464,31 @@ export class IndexStore {
         await awaitTx(tx);
     }
 
-    // Persist the serialized MiniSearch index + its stamp (single fixed key —
-    // there is one BM25 index per vault DB). Overwrites the previous blob.
-    async putBm25(json: string, stamp: unknown): Promise<void> {
+    // Cross-device reindex job (reindex-job.ts). Under its own key, not on MetaConfig: the setMeta
+    // callers build fresh objects and would drop it.
+    async getReindexJob(): Promise<unknown> {
         const db = this.requireDb();
-        const tx = db.transaction(STORE_BM25, 'readwrite');
-        tx.objectStore(STORE_BM25).put({ json, stamp } satisfies Bm25Record, BM25_KEY);
+        const tx = db.transaction(STORE_META, 'readonly');
+        return (await awaitRequest(tx.objectStore(STORE_META).get(REINDEX_JOB_KEY))) ?? null;
+    }
+
+    async setReindexJob(job: unknown): Promise<void> {
+        const db = this.requireDb();
+        const tx = db.transaction(STORE_META, 'readwrite');
+        const store = tx.objectStore(STORE_META);
+        if (job == null) store.delete(REINDEX_JOB_KEY);
+        else store.put(job, REINDEX_JOB_KEY);
         await awaitTx(tx);
     }
 
-    // Read the persisted BM25 blob, or null if none stored yet. The caller
-    // validates the stamp before MiniSearch.loadJSON; an unusable blob just
-    // means the cold start refits.
+    async putBm25(packed: PackedBm25, stamp: unknown): Promise<void> {
+        const db = this.requireDb();
+        const tx = db.transaction(STORE_BM25, 'readwrite');
+        tx.objectStore(STORE_BM25).put({ packed, stamp } satisfies Bm25Record, BM25_KEY);
+        await awaitTx(tx);
+    }
+
+    // The caller must validate the stamp before loading.
     async getBm25(): Promise<Bm25Record | null> {
         const db = this.requireDb();
         const tx = db.transaction(STORE_BM25, 'readonly');
@@ -634,19 +496,21 @@ export class IndexStore {
         return rec ?? null;
     }
 
-    // Bulk write: one transaction per call (matches design-doc guidance —
-    // bulk writes inside a single readwrite transaction are ~10× faster
-    // than one transaction per put on Safari/WKWebView).
-    //
-    // Writes all four stores (chunk_meta + chunk_body + int8 rerank + sign-bit
-    // binary) in the same transaction so they can never diverge — every chunk
-    // has its body, int8 vector, and packed binary sibling at the same chunk_id,
-    // atomically. The v8 split (meta vs body) rides inside that same guarantee.
-    //
-    // Order matters: the sign-bit binary is packed from the TRUE fp32 vector
-    // (before quantization) so the candidate tier carries the model's exact
-    // signs, not int8-rounded ones. Sign is preserved under SQ8 anyway, but a
-    // near-zero component can round across 0 — deriving from fp32 sidesteps that.
+    // Stamp of the BM25 artifact this device last published to the synced sidecar, so a
+    // build that changes the analyzer republishes it instead of leaving peers to refit.
+    async getBm25Published(): Promise<unknown> {
+        const tx = this.requireDb().transaction(STORE_BM25, 'readonly');
+        return (await awaitRequest(tx.objectStore(STORE_BM25).get(BM25_PUBLISHED_KEY))) ?? null;
+    }
+    async putBm25Published(stamp: unknown): Promise<void> {
+        const tx = this.requireDb().transaction(STORE_BM25, 'readwrite');
+        tx.objectStore(STORE_BM25).put(stamp, BM25_PUBLISHED_KEY);
+        await awaitTx(tx);
+    }
+
+    // One transaction for all four stores, so a chunk's tiers can't diverge, and because a
+    // transaction per put is far slower on WebKit. Sign bits come from the int8 row, not the fp32
+    // vector, so they match what a device hydrating that row derives (binary.ts signBitsFromInt8).
     async putBatch(chunks: Chunk[], vectors: Float32Array[]): Promise<void> {
         if (chunks.length === 0) return;
         if (chunks.length !== vectors.length) {
@@ -661,34 +525,26 @@ export class IndexStore {
         for (let i = 0; i < chunks.length; i++) {
             metaStore.put(stripContent(chunks[i]));
             bodyStore.put(chunks[i].content ?? '', chunks[i].chunk_id);
-            binStore.put(packSignBits(vectors[i]), chunks[i].chunk_id);
-            embStore.put(quantizeInt8(vectors[i]), chunks[i].chunk_id);
+            const qv = quantizeInt8(vectors[i]);
+            binStore.put(signBitsFromInt8(qv.q), chunks[i].chunk_id);
+            embStore.put(qv, chunks[i].chunk_id);
         }
         await awaitTx(tx);
     }
 
-    // Hydration write path (sidecar): the (QuantVec, sign-bit) tiers already
-    // exist — decoded verbatim from a sidecar shard another device (or this
-    // device, pre-eviction) produced — so write them as-is with NO re-quantize.
-    // Mirrors putBatch's exact 4-store atomic transaction and per-i order. The
-    // fp32-sign-fidelity invariant putBatch enforces (binary packed from TRUE
-    // fp32) is preserved transitively: the producer derived these bytes from its
-    // fp32 vector at commit time and we copy them unchanged.
-    //
-    // When `fileRecord` is present it joins the SAME transaction (all five
-    // stores), making the per-file commit fully atomic: chunks can no longer land
-    // without their file record — the orphan window sweepOrphanChunks exists to
-    // repair — and one transaction per file replaces the old two (S1). A record
-    // with ZERO chunks is legal (a fully-quarantined file commits no chunks but
-    // must still pin its failure-marker record) and writes just the FILES store.
-    async putBatchQuantized(chunks: Chunk[], tiers: { q: QuantVec; bin: Uint8Array }[], fileRecord?: FileRecord): Promise<void> {
-        if (chunks.length === 0 && fileRecord === undefined) return;
+    // putBatch for tiers that already exist (embed commit, hydration, carry-over). Never re-quantizes;
+    // callers pass bin = signBitsFromInt8(q.q). File records join the same transaction, so chunks
+    // can't land without their record. A record with zero chunks is legal: a fully quarantined file
+    // still needs its marker.
+    async putBatchQuantized(chunks: Chunk[], tiers: { q: QuantVec; bin: Uint8Array }[], fileRecord: FileRecord | FileRecord[] = []): Promise<void> {
+        const files = Array.isArray(fileRecord) ? fileRecord : [fileRecord];
+        if (chunks.length === 0 && files.length === 0) return;
         if (chunks.length !== tiers.length) {
             throw new Error(`chunks/tiers length mismatch: ${chunks.length} vs ${tiers.length}`);
         }
         const db = this.requireDb();
         const scope = chunks.length > 0
-            ? [STORE_CHUNK_META, STORE_CHUNK_BODY, STORE_EMBEDDINGS, STORE_BINARY, ...(fileRecord ? [STORE_FILES] : [])]
+            ? [STORE_CHUNK_META, STORE_CHUNK_BODY, STORE_EMBEDDINGS, STORE_BINARY, ...(files.length > 0 ? [STORE_FILES] : [])]
             : [STORE_FILES];
         const tx = db.transaction(scope, 'readwrite');
         if (chunks.length > 0) {
@@ -703,7 +559,7 @@ export class IndexStore {
                 embStore.put(tiers[i].q, chunks[i].chunk_id);
             }
         }
-        if (fileRecord) tx.objectStore(STORE_FILES).put(fileRecord);
+        for (const f of files) tx.objectStore(STORE_FILES).put(f);
         await awaitTx(tx);
     }
 
@@ -720,28 +576,21 @@ export class IndexStore {
         return await awaitRequest(tx.objectStore(STORE_FILES).get(notePath)) as FileRecord | undefined;
     }
 
-    // Every persisted file record, for the startup mtime-diff sweep (compare
-    // each record's mtimeMs against the live TFile.stat.mtime to find what
-    // changed while Seek wasn't watching). Mirror of listAllChunks.
+    // For the startup sweep that finds what changed while Seek wasn't running.
     async listFileRecords(): Promise<FileRecord[]> {
         const db = this.requireDb();
         const tx = db.transaction(STORE_FILES, 'readonly');
         return await awaitRequest(tx.objectStore(STORE_FILES).getAll()) as FileRecord[];
     }
 
-    // Every chunk_id in the index (KEYS only — far lighter than listAllMeta's full
-    // records). The referential-integrity sweep diffs this against the union of
-    // FILES-record chunk_ids to find orphans.
+    // Keys only; input to findOrphanChunkIds.
     async getAllChunkIds(): Promise<string[]> {
         const db = this.requireDb();
         const tx = db.transaction(STORE_CHUNK_META, 'readonly');
         return await awaitRequest(tx.objectStore(STORE_CHUNK_META).getAllKeys()) as string[];
     }
 
-    // Delete a set of chunk_ids across all four data tiers in ONE transaction. The
-    // FILES store is intentionally untouched — orphans are unreferenced by
-    // definition. The sweep's delete primitive; mirrors deleteFile's atomicity
-    // (the tiers can't diverge) without needing a note_path.
+    // All four data tiers in one transaction. FILES is untouched: these are orphans.
     async deleteChunksByIds(ids: string[]): Promise<void> {
         if (ids.length === 0) return;
         const db = this.requireDb();
@@ -762,26 +611,12 @@ export class IndexStore {
         await awaitTx(tx);
     }
 
-    // Incremental delete: drop one note's chunks across all four data tiers
-    // (chunk_meta + chunk_body + int8 rerank + sign-bit binary) plus its file
-    // record, so the index no longer surfaces it. The inverse of putBatch +
-    // putFileRecord; used by reindexDelta for deletes and the drop-half of a
-    // rename/move.
-    //
-    // Reads the file record to learn the chunk_ids, then deletes everything in
-    // ONE readwrite transaction spanning all five stores so the tiers can't
-    // diverge (same atomicity guarantee putBatch gives on write). No-op (and no
-    // tx) if the path was never indexed — deletes can fire for notes Seek never
-    // saw (excluded folders, sub-min-chars files).
-    //
-    // Returns the chunk_ids removed ([] = path wasn't indexed). The ids are the
-    // delete half of the change-set the incremental cache path (search.ts
-    // applyDelta) tombstones; callers wanting a count take .length.
+    // Drop one note's chunks and its file record in one transaction, so the tiers can't diverge.
+    // Returns the removed chunk_ids for search.ts applyDelta; [] if the path was never indexed.
     async deleteFile(notePath: string): Promise<string[]> {
         const db = this.requireDb();
         const rec = await this.getFileRecord(notePath);
         if (!rec || rec.chunk_ids.length === 0) {
-            // Still drop a stray file record with no chunks, if one exists.
             if (rec) {
                 const tx = db.transaction(STORE_FILES, 'readwrite');
                 tx.objectStore(STORE_FILES).delete(notePath);
@@ -808,10 +643,7 @@ export class IndexStore {
         return rec.chunk_ids;
     }
 
-    // Chunk-diff commit (issue #5): the stored metadata of specific chunks, for
-    // the stable-id drift classification (an id-stable chunk can still carry
-    // changed note-level metadata — tags, properties, line numbers). Missing ids
-    // are simply absent from the map (the caller re-embeds those defensively).
+    // Stored metadata for the given chunks. Missing ids are absent from the map.
     async getChunkMetasByIds(ids: string[]): Promise<Map<string, ChunkMeta>> {
         const out = new Map<string, ChunkMeta>();
         if (ids.length === 0) return out;
@@ -827,9 +659,8 @@ export class IndexStore {
         return out;
     }
 
-    // Chunk-diff commit (issue #5): refresh the metadata rows of id-stable chunks
-    // whose note-level metadata drifted (body/embedding/binary rows untouched —
-    // the content-addressed id guarantees those bytes are still exact).
+    // Refresh metadata rows only, for chunks whose id is unchanged but whose tags, properties or
+    // line numbers moved. The id guarantees the other tiers are still exact.
     async putChunkMetas(metas: ChunkMeta[]): Promise<void> {
         if (metas.length === 0) return;
         const db = this.requireDb();
@@ -839,79 +670,37 @@ export class IndexStore {
         await awaitTx(tx);
     }
 
-    // Full-corpus metadata read (v8 frame-lite): every chunk's metadata, WITHOUT
-    // body text — the cold-frame-rebuild input. Replaces the old listAllChunks,
-    // which dragged the whole body corpus into RAM on every cache miss; bodies
-    // now come from getBodiesByIds/getBodiesMap on demand (snippets, negation,
-    // BM25 refit). Reads only the small chunk_meta store.
+    // All metadata, no body text: the input to a cold frame rebuild.
     async listAllMeta(): Promise<ChunkMeta[]> {
         const db = this.requireDb();
         const tx = db.transaction(STORE_CHUNK_META, 'readonly');
         return await awaitRequest(tx.objectStore(STORE_CHUNK_META).getAll()) as ChunkMeta[];
     }
 
-    // Stage-1 read: pull every chunk's packed sign-bit vector. Cheap (~64 KB
-    // per 1k chunks at d=512) and intended to be cached in memory by the
-    // search orchestrator across queries — see search.ts binaryIndexCache.
-    // The cursor walk produces ids and per-chunk Uint8Arrays in IDB order;
-    // callers concatenate them into one contiguous buffer for scoring.
+    // Every packed sign-bit vector, in key order. search.ts caches the result.
     async listAllBinary(): Promise<{ ids: string[]; packed: Uint8Array[] }> {
         const db = this.requireDb();
         const tx = db.transaction(STORE_BINARY, 'readonly');
         const store = tx.objectStore(STORE_BINARY);
         const ids: string[] = [];
         const packed: Uint8Array[] = [];
-        await new Promise<void>((resolve, reject) => {
-            const cursor = store.openCursor();
-            cursor.onsuccess = () => {
-                const c = cursor.result;
-                if (!c) { resolve(); return; }
-                ids.push(String(c.key));
-                packed.push(c.value as Uint8Array);
-                c.continue();
-            };
-            cursor.onerror = () => reject(cursor.error ?? new Error('cursor read failed'));
-        });
+        await readAllRows(store, (id, v) => { ids.push(id); packed.push(v as Uint8Array); });
         return { ids, packed };
     }
 
-    // Bulk read of the int8 rerank tier: every {chunk_id → QuantVec}. Mirrors
-    // listAllBinary — one readonly cursor, raw {q,s} (NO dequant). Consumed once
-    // per dataGeneration by ensureFrame() (search.ts) to assemble the resident
-    // rerank block held in RAM, so stage-2 can dequantize candidates without a
-    // per-keystroke IDB round-trip. The resident block dequantizes on demand
-    // with the SAME dequantizeInt8 that getEmbeddingsByIds uses below, so the
-    // two paths are bit-identical — only the byte source (RAM vs IDB) differs.
+    // The whole int8 tier, not dequantized, for the resident rerank block (search.ts ensureFrame).
     async listAllEmbeddings(): Promise<{ ids: string[]; vecs: QuantVec[] }> {
         const db = this.requireDb();
         const tx = db.transaction(STORE_EMBEDDINGS, 'readonly');
         const store = tx.objectStore(STORE_EMBEDDINGS);
         const ids: string[] = [];
         const vecs: QuantVec[] = [];
-        await new Promise<void>((resolve, reject) => {
-            const cursor = store.openCursor();
-            cursor.onsuccess = () => {
-                const c = cursor.result;
-                if (!c) { resolve(); return; }
-                ids.push(String(c.key));
-                vecs.push(c.value as QuantVec);
-                c.continue();
-            };
-            cursor.onerror = () => reject(cursor.error ?? new Error('cursor read failed'));
-        });
+        await readAllRows(store, (id, v) => { ids.push(id); vecs.push(v as QuantVec); });
         return { ids, vecs };
     }
 
-    // Phase-0 diagnostic (read-only, no schema touch): walk every store once and
-    // sum the LOGICAL bytes of each row by the store's value shape (see
-    // index-size.ts for the rules). One readonly cursor per store — the same
-    // listAllBinary idiom — so it never holds the whole index in memory. The
-    // caller (main.ts) pairs the returned logical total with
-    // navigator.storage.estimate() so physical − logical = LevelDB slack.
-    //
-    // The legacy `chunks` store is intentionally omitted: it's deleted on the v8
-    // upgrade and absent on any live index. A store missing from this DB version
-    // is skipped (objectStoreNames guard) rather than throwing.
+    // Diagnostic: sum each store's logical bytes by its value shape (index-size.ts). A cursor per
+    // store, so the index is never held in memory.
     async measureSizes(): Promise<{ stores: StoreSizeRow[]; logicalBytes: number }> {
         const db = this.requireDb();
         const plan: { store: string; label: string; rule: SizingRule }[] = [
@@ -947,39 +736,14 @@ export class IndexStore {
         return { stores, logicalBytes };
     }
 
-    // Embed-free compaction. RETAINED BUT UNWIRED — no UI/CLI/orchestrator surface
-    // reaches it (removed 2026-06-20 after a live test disproved its premise). It is
-    // kept only as a tested mechanism for a possible future iOS-gated experiment.
-    //
-    // Premise (DISPROVEN on desktop): snapshot → deleteDatabase → rewrite would shed
-    // the LevelDB slack incremental writes accrue. Reality: Chromium backs IndexedDB
-    // with LevelDB, which frees only the LOGICAL keyspace on deleteDatabase and
-    // compacts dead SSTables on its own size-triggered schedule — never from web
-    // code. A live run GREW the store 60 → 72 MB (the rewrite adds a fresh generation
-    // and reclaims nothing). So this does NOT reclaim physical disk on desktop;
-    // desktop slack is harmless (40 GB quota) and not web-fixable. iOS (WKWebView,
-    // SQLite-backed) MIGHT drop the per-DB file on deleteDatabase and actually
-    // reclaim — UNTESTED — which is the only reason this code survives.
-    // Mechanism (data-safe, search-identical, ~0.9 s for ~21k records):
-    //   1. snapshot every store into RAM (the whole logical index is ~12–18 MB)
-    //   2. close + `nukeDatabase` (frees logical keyspace; physical only on iOS, if)
-    //   3. reopen (recreates empty stores at DB_VERSION)
-    //   4. rewrite the identical records into the fresh DB, one atomic tx
-    // The logical index is byte-for-byte unchanged, so callers need NOT re-embed,
-    // re-warm caches, or bump dataGeneration.
-    //
-    // Concurrency: the DB is CLOSED between steps 2–3, so any future caller MUST run
-    // this under the orchestrator's write mutex exactly as reindexAll does — a
-    // delta/search hitting requireDb() mid-window would throw.
-    //
-    // Crash window: a process death between deleteDatabase and the rewrite commit
-    // loses the index (the RAM snapshot dies with it). It is fully recoverable —
-    // a reindex on desktop, a sidecar-hydrate on mobile (the vectors live in the
-    // sidecar too) — and the window is one bulk write of ~15 MB, but it is real.
+    // Embed-free compaction: snapshot every store to RAM, delete the database, rewrite the same
+    // records. UNWIRED on purpose: on desktop it reclaims nothing, because LevelDB compacts on its own
+    // schedule. It might on iOS (SQLite-backed), which is untested.
+    // Any caller must hold the orchestrator's write mutex: the DB is closed midway, so a concurrent
+    // search or delta would throw. A crash before the rewrite commits loses the index.
     async compact(): Promise<{ records: number; stores: number }> {
         const db = this.requireDb();
 
-        // 1. Snapshot. One readonly cursor per store, capturing primaryKey + value.
         const snapshot: StoreSnapshot[] = [];
         for (const spec of COMPACTION_STORES) {
             if (!db.objectStoreNames.contains(spec.store)) continue;
@@ -999,15 +763,12 @@ export class IndexStore {
         }
         const expected = snapshot.reduce((n, s) => n + s.records.length, 0);
 
-        // 2–3. Drop the bloated DB and reopen a fresh, empty one. Mirrors
-        // reindexAllInner's reset dance (close so deleteDatabase isn't self-blocked).
+        // Close first, or deleteDatabase blocks on our own connection.
         this.close();
         await nukeDatabase(this._dbName);
-        await this.open();   // scope-less: reuses _dbName from the onload open(appId)
+        await this.open();
 
-        // 4. Rewrite. One readwrite transaction over every store = atomic (a failure
-        // aborts the whole rewrite, leaving the snapshot in RAM) and the fast bulk
-        // path on WKWebView. In-line-keyed stores omit the explicit key.
+        // One transaction over every store, so the rewrite is all or nothing.
         const fresh = this.requireDb();
         const storeNames = snapshot.map(s => s.store);
         if (storeNames.length > 0) {
@@ -1020,8 +781,7 @@ export class IndexStore {
             await awaitTx(tx);
         }
 
-        // Belt-and-braces: the rewrite tx is atomic, but a count mismatch would flag
-        // a snapshot/key bug — surface it loudly rather than leave a thinned index.
+        // A mismatch means a snapshot or key bug; fail loudly instead of leaving a thinned index.
         let restored = 0;
         if (storeNames.length > 0) {
             const tx = fresh.transaction(storeNames, 'readonly');
@@ -1034,70 +794,51 @@ export class IndexStore {
         return { records: expected, stores: snapshot.length };
     }
 
-    // Stage-2 read: pull rerank vectors for just the candidate chunk_ids the
-    // binary stage picked, dequantizing int8 → fp32 so callers see plain
-    // Float32Array (the search pipeline is unchanged by the storage format).
-    // Returns vectors aligned to the input `ids` order; missing ids get `null`
-    // (defensive — a candidate id without a stored sibling means data
-    // corruption, but we'd rather skip-and-continue than throw mid-search).
-    //
-    // One readonly cursor that JUMPS to each wanted key (collectByKeyJump) — not
-    // N independent .get()s, and not a range scan over uniform hash keys. This
-    // is now the ALWAYS path on mobile (the B2 resident-block gate in search.ts
-    // disables the RAM tier there). dequantizeInt8 is unchanged, so the output
-    // is byte-identical to the old per-get path: aligned to input order,
-    // duplicates resolved from the map, missing ids → null.
-    async getEmbeddingsByIds(ids: string[]): Promise<Array<Float32Array | null>> {
+    // Stage-2 read when the int8 tier is not resident, aligned to the input order. A missing id gives
+    // null: degrade that row instead of failing the search. Not dequantized (quant.ts cosineInt8Vecs).
+    async getQuantByIds(ids: string[]): Promise<Array<QuantVec | null>> {
         if (ids.length === 0) return [];
-        const db = this.requireDb();
-        const tx = db.transaction(STORE_EMBEDDINGS, 'readonly');
-        const found = await collectByKeyJump(
-            tx.objectStore(STORE_EMBEDDINGS),
-            ids,
-            v => { const rec = v as QuantVec; return dequantizeInt8(rec.q, rec.s); },
-        );
-        return ids.map(id => found.get(id) ?? null);
+        const tx = this.requireDb().transaction(STORE_EMBEDDINGS, 'readonly');
+        return await collectByGets(tx.objectStore(STORE_EMBEDDINGS), ids) as Array<QuantVec | null>;
     }
 
-    // Lazy body fetch (v8 frame-lite): the resident frame is metadata-only, so
-    // body text for the ≤topK results (snippets + ScoredChunk hydration) is read
-    // on demand here. Same cursor-jump shape as getEmbeddingsByIds; aligned to
-    // input order, missing ids → null.
+    // One page of the int8 tier in key order, to fill the resident block in the background on mobile
+    // (search.ts fillResidentInt8). `after` is the last key of the previous page.
+    async getEmbeddingsPage(after: string | null, limit: number): Promise<{ ids: string[]; vecs: QuantVec[] }> {
+        const store = this.requireDb().transaction(STORE_EMBEDDINGS, 'readonly').objectStore(STORE_EMBEDDINGS);
+        const range = after === null ? null : IDBKeyRange.lowerBound(after, true);
+        const [ids, vecs] = await Promise.all([
+            awaitRequest(store.getAllKeys(range, limit)), awaitRequest(store.getAll(range, limit)),
+        ]);
+        return { ids: ids.map(String), vecs: vecs as QuantVec[] };
+    }
+
+    // Body text for the results shown, aligned to the input order; missing = null.
     async getBodiesByIds(ids: string[]): Promise<Array<string | null>> {
         if (ids.length === 0) return [];
-        const db = this.requireDb();
-        const tx = db.transaction(STORE_CHUNK_BODY, 'readonly');
-        const found = await collectByKeyJump(tx.objectStore(STORE_CHUNK_BODY), ids, v => v as string);
-        return ids.map(id => found.get(id) ?? null);
+        const tx = this.requireDb().transaction(STORE_CHUNK_BODY, 'readonly');
+        return await collectByGets(tx.objectStore(STORE_CHUNK_BODY), ids) as Array<string | null>;
     }
 
-    // Body text for a set of ids as a Map (present ids only). Used by BM25 fit()
-    // and `-term` negation, which key bodies by chunk_id rather than position.
-    // The bodies are transient at the call site (folded into the inverted index
-    // / a token scan, not retained), so a full-corpus fetch here is acceptable on
-    // the rare refit / negation path; warm search never calls it.
+    // Body text by chunk_id, present ids only. For the BM25 fit and `-term` negation.
     async getBodiesMap(ids: string[]): Promise<Map<string, string>> {
         if (ids.length === 0) return new Map();
         const db = this.requireDb();
         const tx = db.transaction(STORE_CHUNK_BODY, 'readonly');
-        return await collectByKeyJump(tx.objectStore(STORE_CHUNK_BODY), ids, v => v as string);
+        const store = tx.objectStore(STORE_CHUNK_BODY);
+        // For most of the store, a paged read beats a key-jump per row.
+        if (ids.length < BULK_BODY_MIN || ids.length * 4 < await awaitRequest(store.count())) {
+            return await collectByKeyJump(store, ids, v => v as string);
+        }
+        const want = new Set(ids), out = new Map<string, string>();
+        await readAllRows(store, (id, v) => { if (want.has(id)) out.set(id, v as string); });
+        return out;
     }
 
-    // Carry-over read (F13): for a set of chunk_ids, pull each chunk's text plus
-    // its RAW rerank + sign tiers (NO dequant) in one readonly transaction. Used
-    // to harvest the vectors of chunks about to be deleted so a move / no-op
-    // re-flush can re-key the IDENTICAL vector under the new (path-salted) chunk_id
-    // instead of re-running the model — re-deriving from getEmbeddingsByIds' fp32
-    // would NOT be byte-identical (it dequantizes). Missing ids → null. Issues all
-    // 4N gets synchronously up front so the readonly tx can't auto-commit mid-read.
-    //
-    // The chunk text is REASSEMBLED from the v8 split: chunk_meta (everything but
-    // the body) + chunk_body (the content), exactly mirroring putBatch's write.
-    // The caller keys carry-over by embedInput (title\n\ncontent\n\ndenseSuffix),
-    // so the body is mandatory — a null here just means that chunk re-embeds
-    // normally. (This previously read the single pre-v8 `chunks` store, which the
-    // v8 upgrade deletes and never recreates; reading it threw NotFoundError and
-    // aborted every warm-model carry-over delta.)
+    // Carry-over read: the chunk's text plus its raw tiers, so an unchanged chunk can be re-keyed
+    // under a new chunk_id without re-embedding. Never dequantize here: re-deriving the tiers from
+    // fp32 is not byte-identical. The body is needed because the caller compares embedInput.
+    // All gets are issued up front so the transaction can't auto-commit midway. Missing = null.
     async getTiersByIds(ids: string[]): Promise<Array<{ chunk: Chunk; q: QuantVec; sign: Uint8Array } | null>> {
         if (ids.length === 0) return [];
         const db = this.requireDb();
@@ -1118,62 +859,33 @@ export class IndexStore {
             const body = bodies[i] as string | undefined;
             const q = qs[i] as QuantVec | undefined;
             const sign = signs[i] as Uint8Array | undefined;
-            // body === undefined is the only miss (an empty-content chunk stores '',
-            // which is a valid body — embedInput re-creates `title\n\n` for it).
+            // An empty chunk stores '', which is a valid body.
             if (!meta || body === undefined || !q || !sign) return null;
             return { chunk: { ...meta, content: body }, q, sign };
         });
     }
 
-    // Lazy backfill: if the binary store has fewer rows than the fp32 store,
-    // pack the missing ones. Runs after open() on plugin start (only does
-    // real work once, after a v3→v4 upgrade where the binary store was newly
-    // created against an already-populated fp32 store).
-    //
-    // Two-phase to sidestep IDB's read-vs-write transaction serialization:
-    //   1. Drain fp32 inside one readonly cursor, packing bytes into RAM as
-    //      we go. Awaiting a writeback inside the cursor would deadlock —
-    //      the open cursor holds the read-tx, and the writeback can't
-    //      proceed until the read-tx closes, which can't happen while the
-    //      cursor is still awaited.
-    //   2. After the cursor closes, write back in fixed-size batches.
-    //
-    // Memory ceiling on phase 1 is ~n × (id ~60 B + bytesPerVec ~64 B) =
-    // ~700 KB at 5.5k chunks — well within the iOS Path-A 50 MB jetsam
-    // ceiling discussed in the header comment.
-    //
-    // Returns the number of packed rows written (0 = no work needed, the
-    // common steady-state case).
+    // Bring the binary store in line with the int8 store; returns the rows written. Works when rows
+    // are missing, or once when the DB predates SIGN_SOURCE: bits packed from fp32 differ from
+    // int8-derived ones where a small negative rounded to 0.
+    // Read everything first, then write: awaiting a write inside the read transaction deadlocks.
     async backfillBinaryIfMissing(onProgress?: (done: number) => void): Promise<number> {
         const db = this.requireDb();
         const counts = await this.count();
-        if (counts.binary >= counts.embeddings) return 0;
+        const stamped = await awaitRequest(db.transaction(STORE_META, 'readonly').objectStore(STORE_META).get(SIGN_SOURCE_KEY)) === SIGN_SOURCE;
+        if (stamped && counts.binary >= counts.embeddings) return 0;
 
-        // Phase 1: drain the rerank tier → packed sign-bytes in memory. Records
-        // are int8 QuantVec now, so dequant before packing (sign is preserved
-        // under SQ8, but going through the same packSignBits keeps one code path).
+        const have = new Map<string, Uint8Array>();
+        await readAllRows(db.transaction(STORE_BINARY, 'readonly').objectStore(STORE_BINARY), (id, v) => { have.set(id, v as Uint8Array); });
         const pending: Array<{ id: string; bytes: Uint8Array }> = [];
         const rtx = db.transaction(STORE_EMBEDDINGS, 'readonly');
         const rstore = rtx.objectStore(STORE_EMBEDDINGS);
-        await new Promise<void>((resolve, reject) => {
-            const cursor = rstore.openCursor();
-            cursor.onsuccess = () => {
-                const c = cursor.result;
-                if (!c) { resolve(); return; }
-                const rec = c.value as QuantVec;
-                pending.push({
-                    id: String(c.key),
-                    bytes: packSignBits(dequantizeInt8(rec.q, rec.s)),
-                });
-                c.continue();
-            };
-            cursor.onerror = () => reject(cursor.error ?? new Error('cursor read failed'));
+        await readAllRows(rstore, (id, v) => {
+            const bytes = signBitsFromInt8((v as QuantVec).q), old = have.get(id);
+            if (!old || old.length !== bytes.length || old.some((b, i) => b !== bytes[i])) pending.push({ id, bytes });
         });
 
-        // Phase 2: chunked writeback. Each batch is one transaction so a mid-
-        // backfill crash leaves a partially-populated binary store (which
-        // the next open() will resume from — the count guard at the top makes
-        // backfill idempotent).
+        // A crash midway is safe: the stamp is written last and rows already right are skipped.
         const BACKFILL_BATCH = 200;
         let written = 0;
         for (let i = 0; i < pending.length; i += BACKFILL_BATCH) {
@@ -1184,6 +896,11 @@ export class IndexStore {
             await awaitTx(wtx);
             written += slice.length;
             onProgress?.(written);
+        }
+        if (!stamped) {
+            const mtx = db.transaction(STORE_META, 'readwrite');
+            mtx.objectStore(STORE_META).put(SIGN_SOURCE, SIGN_SOURCE_KEY);
+            await awaitTx(mtx);
         }
         return written;
     }
@@ -1201,26 +918,13 @@ export class IndexStore {
     }
 }
 
-// Drop the entire database (used by Full Reindex). Cleaner than iterating
-// stores: `indexedDB.deleteDatabase` releases all space atomically.
-//
-// IMPORTANT: every IDBDatabase connection to seek-index MUST be closed
-// before calling this — `deleteDatabase` waits for outstanding connections,
-// and if none close, `onblocked` fires forever. The orchestrator handles
-// this by closing its persistent store handle before invoking nuke and
-// re-opening after.
-//
-// Returns pre-deletion counts so the reset log entry has something to report.
+// Drop the whole database (full reindex). Every connection to it must be closed first, or
+// deleteDatabase blocks. Returns the pre-deletion counts for the log.
 export async function nukeDatabase(dbName: string): Promise<{ chunks: number; embeddings: number; binary: number; files: number }> {
     let preCount = { chunks: 0, embeddings: 0, binary: 0, files: 0 };
 
-    // Open a transient connection, get counts, close it before deleteDatabase.
-    // versionchange listener is a belt-and-braces measure: if some other tab
-    // is holding the DB open, this lets us nudge it to release.
     try {
-        // allowRecovery=false: keep VersionError recovery scoped to the primary
-        // IndexStore.open() path. nukeDatabase is about to delete this DB anyway, so
-        // a recover-then-delete here would be a pointless double-delete race.
+        // allowRecovery=false: this DB is about to be deleted anyway.
         const db = await openDb(dbName, /*allowRecovery*/ false);
         try {
             const tx = db.transaction([STORE_CHUNK_META, STORE_EMBEDDINGS, STORE_BINARY, STORE_FILES], 'readonly');
@@ -1235,9 +939,24 @@ export async function nukeDatabase(dbName: string): Promise<{ chunks: number; em
             db.close();
         }
     } catch {
-        // DB may not exist yet — fine, counts stay zero.
+        // The DB may not exist yet.
     }
 
     await deleteDbWithBlockGuard(dbName);
     return preCount;
+}
+
+// Each of these opens its own transactions and can safely run twice, so the whole call is repeated.
+// open, close and compact are left out on purpose.
+const RERUN_AFTER_SUSPEND = [
+    'getMeta', 'setMeta', 'getReindexJob', 'setReindexJob', 'putBm25', 'getBm25', 'getBm25Published', 'putBm25Published',
+    'putBatch', 'putBatchQuantized', 'putFileRecord', 'getFileRecord', 'listFileRecords', 'getAllChunkIds',
+    'deleteChunksByIds', 'deleteFile', 'getChunkMetasByIds', 'putChunkMetas', 'listAllMeta', 'listAllBinary',
+    'listAllEmbeddings', 'getQuantByIds', 'getEmbeddingsPage', 'getBodiesByIds', 'getBodiesMap', 'getTiersByIds',
+    'backfillBinaryIfMissing', 'count',
+] as const satisfies ReadonlyArray<keyof IndexStore>;
+for (const name of RERUN_AFTER_SUSPEND) {
+    const proto = IndexStore.prototype as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const op = proto[name];
+    proto[name] = function (this: IndexStore, ...args) { return rerunAfterSuspend(() => op.apply(this, args)); };
 }

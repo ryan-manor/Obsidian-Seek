@@ -1,22 +1,16 @@
-// Hand-written WebGPU (WGSL) encoder for granite-embedding-97m-multilingual-r2
-// (ModernBERT, 12 layers, H=384, 12 heads × 32, GLU MLP 1536, alternating
-// global / sliding-window(±64) attention, RoPE). Consumes the SAME model_q4.onnx
-// bytes transformers.js caches (see onnx-weights.js) — no second artifact.
+// Hand-written WebGPU encoder for granite-embedding-97m-multilingual-r2 (ModernBERT, 12 layers,
+// H=384, 12 heads x 32, GLU MLP 1536, alternating global / sliding-window attention, RoPE).
+// Reads the same model_q4.onnx transformers.js caches (onnx-weights.js).
 //
-// Why this exists (the iPhone problem in one paragraph): on WebKit, ORT-Web's
-// WebGPU path drags in a 14–24 MB jspi/asyncify wasm glue, a 4 GiB shared
-// WebAssembly.Memory reservation, the ORT #26827 WASM-compile hang, a bucketed
-// storage-buffer pool that grows with every distinct tensor shape, and a
-// per-shape shader compile (hence the warmup grid). This engine has none of
-// that: no wasm, sequence length is a UNIFORM (one pipeline per kernel, compiled
-// once, any S), a fixed set of buffers allocated up front, and the 43 MB token
-// embedding table never touches the GPU (rows are dequantized on the CPU).
-//
-// Numerics: fp32 activations, int4 weights dequantized in-register — the same
-// math ORT does with accuracy_level=0, i.e. what ORT-WebGPU does on desktop.
-//
-// Limits: uses only WebGPU DEFAULT limits (16 KiB workgroup storage, 256
-// invocations, 128 MiB storage binding) so it runs anywhere WebGPU does.
+// It exists for WebKit, where ORT-Web's WebGPU path brings a large wasm glue, a 4 GiB memory
+// reservation, the ORT #26827 hang, a buffer pool that grows with every tensor shape and a shader
+// compile per shape. Design rules, shared by all Seek engines:
+//  - no wasm
+//  - sequence length is a uniform: one pipeline per kernel, compiled once
+//  - a fixed set of buffers allocated up front
+//  - the token table never goes to the GPU
+//  - only WebGPU default limits (16 KiB workgroup storage, 128 MiB storage binding)
+// Activations are fp32; int4 weights are dequantized in the shader, as ORT does.
 
 import { gatherEmbeddings } from './onnx-weights.js';
 
@@ -60,11 +54,9 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 }`;
 
 // y[rows,N] (=|+=) x[rows,K] · Wᵀ, W = MatMulNBits u4 blocks of 32, zp 8.
-// One thread per output column n, TM rows per workgroup: each weight block is
-// read from memory ONCE per TM rows (the query path is weight-bandwidth bound,
-// rows ≤ ~16). The X tile for the current K-block is staged in shared memory.
-// inMode 1 = GLU fused into the load: x(s,k) = silu(u[s,k]) * u[s,K+k], with u
-// the [rows, 2K] Wi output — so the gated activation is never materialized.
+// Queries are limited by weight bandwidth, so each weight block is read once per TM rows.
+// inMode 1 = GLU fused into the load: x(s,k) = silu(u[s,k]) * u[s,K+k], with u the [rows, 2K] Wi
+// output, so the gated activation is never materialized.
 const MATMUL = DIMS + /* wgsl */ `
 struct P { N: u32, K: u32, accumulate: u32, inMode: u32 };
 @group(0) @binding(1) var<uniform> p: P;
@@ -119,13 +111,10 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
   }
 }`;
 
-// Register-tiled variant for indexing-sized row counts, where MATMUL turns
-// compute-bound (it re-decodes every weight once per 8 rows and does 8 FMAs per
-// decode). Each 128-thread workgroup owns a 64-row × 64-column output tile; per
-// K-block of 32 it stages X (64×32) and the dequantized W block (32×64) in
-// shared memory (8 KiB each = the 16 KiB default limit), then every thread
-// accumulates an 8-row × 4-column sub-tile: per k, 2+1 vec4 shared loads feed
-// 32 FMAs. Requires N % 64 == 0 (true for every granite matmul).
+// Register-tiled variant for indexing-sized row counts, where MATMUL becomes compute-bound. Each
+// 128-thread workgroup owns a 64 x 64 output tile and stages X and the dequantized W block in shared
+// memory (8 KiB each, the whole 16 KiB default limit); each thread accumulates 8 rows x 4 columns.
+// Requires N % 64 == 0.
 const MT = 64, NT = 64;
 const MATMUL_TILED = DIMS + /* wgsl */ `
 struct P { N: u32, K: u32, accumulate: u32, inMode: u32 };
@@ -208,7 +197,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 }`;
 
 // In-place rotate_half RoPE on the q and k slices of qkv [rows, 3, NH, D].
-// cos/sin tables are precomputed on the CPU in f64 → [maxS, D/2] per theta.
+// Tables are precomputed on the CPU: [maxS, D/2] per theta.
 const ROPE = DIMS + /* wgsl */ `
 struct P { NH: u32, D: u32, tableOff: u32, pad: u32 };
 @group(0) @binding(1) var<uniform> p: P;
@@ -235,8 +224,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
   qkv[base + i + hlf] = b * t.x + a * t.y;
 }`;
 
-// One workgroup per (query row, head). Scores over the (padding- and
-// window-masked) keys live in shared memory; S ≤ MAXS_ATTN.
+// One workgroup per (query row, head). Scores live in shared memory, so S <= MAXS_ATTN.
 const MAXS_ATTN = 512;
 const ATTN = DIMS + /* wgsl */ `
 struct P { NH: u32, D: u32, window: u32, isGlobal: u32 };
@@ -299,13 +287,9 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
   if (lid.x < p.D) { o[r * H + hd * p.D + lid.x] = (red[lid.x] + red[lid.x + p.D]) * inv; }
 }`;
 
-// Tiled attention for indexing-sized inputs (flash-style, online softmax).
-// One workgroup per (sequence, block of QB query rows, head); one thread per
-// query row holding q and the output accumulator in registers. K/V tiles of KT
-// keys are staged in shared memory ONCE per workgroup (vs once per query row in
-// ATTN above), and sliding-window layers skip key tiles outside the block's
-// ±window span instead of masking all S keys. Shared memory: 2 × KT × 32 f32 =
-// 8 KiB, inside the 16 KiB default limit.
+// Tiled attention for indexing-sized inputs (flash-style, online softmax). One workgroup per
+// (sequence, block of QB query rows, head), one thread per query row. K/V tiles of KT keys are staged
+// once per workgroup, and sliding-window layers skip tiles outside the block's window.
 const QB = 64, KT = 32;
 const ATTN_TILED = DIMS + /* wgsl */ `
 struct P { NH: u32, D: u32, window: u32, isGlobal: u32 };
@@ -382,8 +366,7 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
 
 // ── host ──────────────────────────────────────────────────────────────────
 export class WgslEncoder {
-    // weights: loadGraniteWeights() result. maxRows bounds B*S (activation
-    // buffers are allocated once for it — the whole point is a FIXED footprint).
+    // weights: loadGraniteWeights() result. maxRows bounds B*S; buffers are allocated once for it.
     static async create(weights, config, { device, maxRows = 128, maxS = 128 } = {}) {
         if (!device) {
             const adapter = await navigator.gpu?.requestAdapter();
@@ -417,7 +400,7 @@ export class WgslEncoder {
         };
         const f32bits = (f) => new Uint32Array(new Float32Array([f]).buffer)[0];
 
-        // activations (fixed footprint)
+        // activations: allocated once, never grown
         this.dims = buf(16, GPUBufferUsage.UNIFORM | CD);
         this.x = buf(maxRows * H * 4, S_ | CD | CS);
         this.h = buf(maxRows * H * 4, S_ | CD);
@@ -440,7 +423,7 @@ export class WgslEncoder {
         });
         this.rope = upload(new Uint8Array(tbl.buffer));
 
-        // pipelines — one per kernel, compiled once, valid for every S
+        // one pipeline per kernel, valid for every S
         const pipe = (code) => device.createComputePipeline({
             layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' },
         });
@@ -450,7 +433,7 @@ export class WgslEncoder {
             entries: bufs.map((b, i) => ({ binding: i, resource: { buffer: b } })),
         });
 
-        // weights + one pre-built bind group per dispatch → forward() only encodes
+        // one pre-built bind group per dispatch, so embed() only encodes
         const eps = f32bits(config.norm_eps), win = config.local_attention / 2;
         const ops = [];   // { pipeline, bindGroup, grid: (rows) => [x,y,z] }
         const lnOp = (inBuf, w, outBuf) => ops.push({
@@ -461,12 +444,14 @@ export class WgslEncoder {
             if (W.bs !== BLK) throw new Error('block size ' + W.bs);
             if (W.N % NT !== 0) throw new Error('N % ' + NT + ' != 0: ' + W.N);
             const bufs = [this.dims, uni([W.N, W.K, accumulate, inMode]), inBuf, upload(W.q), upload(W.scales), outBuf];
+            // These closures live as long as the engine: capture N, never W, whose views would pin
+            // the whole model file in memory.
+            const N = W.N;
             ops.push({
                 p: P.mm, g: bg(P.mm, bufs),
-                grid: (rows) => [Math.ceil(W.N / WG), Math.ceil(rows / TM), 1],
-                // many rows (indexing batches) take the register-tiled kernel
+                grid: (rows) => [Math.ceil(N / WG), Math.ceil(rows / TM), 1],
                 alt: { use: (rows) => rows >= this.tiledMinRows, p: P.mmT, g: bg(P.mmT, bufs),
-                    grid: (rows) => [W.N / NT, Math.ceil(rows / MT), 1] },
+                    grid: (rows) => [N / NT, Math.ceil(rows / MT), 1] },
             });
         };
         const ropeU = [uni([NH, D, 0, 0]), uni([NH, D, maxS * half, 0])];
@@ -483,7 +468,6 @@ export class WgslEncoder {
                 grid: (rows) => [Math.ceil(rows * NH * D / 64), 1, 1] });
             const attnBufs = [this.dims, glob ? attnU[0] : attnU[1], this.qkv, this.lens, this.att];
             ops.push({ p: P.attn, g: bg(P.attn, attnBufs), grid: (rows) => [rows, NH, 1],
-                // long sequences (indexing) take the tiled kernel; queries keep the per-row one
                 alt: { use: (rows, S) => S >= this.tiledMinS, p: P.attnT, g: bg(P.attnT, attnBufs), grid: (rows, S, B) => [B * Math.ceil(S / QB), NH, 1] } });
             mmOp(this.att, Lw.Wo, this.x, 1);                 // x += attn · Woᵀ
             lnOp(this.x, Lw.mlpNorm, this.h);
@@ -499,9 +483,7 @@ export class WgslEncoder {
         this.stats = { gpuBytes, activationBytes, weightBytes: gpuBytes - activationBytes, dispatches: ops.length + 1 };
     }
 
-    // seqs: array of token-id arrays (B sequences). Returns B normalized
-    // Float32Array(H) CLS vectors. Pads to the longest sequence (no bucket
-    // ladder needed: S is a uniform, nothing recompiles per shape).
+    // seqs: B token-id arrays. Returns B normalized CLS vectors. Pads to the longest sequence.
     async embed(seqs) {
         const { device, H } = this;
         const B = seqs.length, S = Math.max(...seqs.map((s) => s.length));

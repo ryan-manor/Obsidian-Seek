@@ -484,6 +484,16 @@ describe('excludedNotePaths (note-level, token match)', () => {
         expect(excludedNotePaths(chunks, ['work'], getBody(chunks)).size).toBe(0);
     });
 
+    it('an id excludes only that id, never notes with one of its parts', () => {
+        const chunks = [
+            makeChunk({ chunk_id: 'a', note_path: 'A.md', content: 'gpt4 notes for FY27' }),
+            makeChunk({ chunk_id: 'b', note_path: 'B.md', content: 'gpt basics, 27 items' }),
+        ];
+        const hidden = (q: string) => [...excludedNotePaths(chunks, parseQuery(q).filters!.exclude!, getBody(chunks))];
+        expect(hidden('notes -gpt4')).toEqual(['A.md']);
+        expect(hidden('notes -27')).toEqual(['B.md']);
+    });
+
     it('excludes whole note when ANY chunk matches (note-level)', () => {
         const chunks = [
             makeChunk({ chunk_id: 'a1', note_path: 'A.md', content: 'intro text' }),
@@ -559,9 +569,14 @@ describe('parseQuery / cleaned query', () => {
         expect(filters!.tags).toEqual(['meetings']);
     });
 
-    it('tagsMatchAll defaults to false (OR semantics in v1)', () => {
-        const { filters } = parseQuery('#a #b');
-        expect(filters!.tagsMatchAll).toBe(false);
+    it('multiple tags AND: a note must carry every one', () => {
+        const { filters } = parseQuery('tag:trips/LA2026 [pageType:places] tag:meetings');
+        expect(filters!.tagsMatchAll).toBe(true);
+        const properties = { pageType: 'places' };
+        const one = makeChunk({ metadata: { tags: ['trips/LA2026'], properties } });
+        const both = makeChunk({ metadata: { tags: ['trips/LA2026', 'meetings/1x1'], properties } });
+        expect(matchesFilters(one, filters!)).toBe(false);
+        expect(matchesFilters(both, filters!)).toBe(true);
     });
 });
 
@@ -569,7 +584,7 @@ describe('parseQuery / cleaned query', () => {
 // matchesFilters / compileMatcher — Seek-specific filter application
 // =====================================================================
 
-describe('matchesFilters / tags (hierarchical, OR)', () => {
+describe('matchesFilters / tags (hierarchical)', () => {
     it('parent filter matches child tag', () => {
         const c = makeChunk({ metadata: { tags: ['meetings/1x1'] } });
         expect(matchesFilters(c, filters({ tags: ['meetings'] }))).toBe(true);
@@ -590,7 +605,7 @@ describe('matchesFilters / tags (hierarchical, OR)', () => {
         expect(matchesFilters(c, filters({ tags: ['meetings/1x1'] }))).toBe(false);
     });
 
-    it('OR across multiple filter tags', () => {
+    it('tagsMatchAll: false = OR semantics', () => {
         const c = makeChunk({ metadata: { tags: ['projects'] } });
         expect(matchesFilters(c, filters({ tags: ['meetings', 'projects'] }))).toBe(true);
     });
@@ -647,6 +662,18 @@ describe('matchesFilters / frontmatter (Obsidian-style: substring + wikilink + q
 
     it('non-matching value rejected', () => {
         expect(matchesFilters(c, filters({ frontmatter: { context: 'personal' } }))).toBe(false);
+    });
+
+    it('repeated key ANDs: every value must match, in either order', () => {
+        const both = makeChunk({ metadata: { properties: { genre: ['scifi', 'fantasy'] } } });
+        const one = makeChunk({ metadata: { properties: { genre: 'fantasy' } } });
+        for (const q of ['[genre:scifi] [genre:fantasy]', '[genre:fantasy] [genre:scifi]']) {
+            const { filters: f } = parseQuery(q);
+            expect(matchesFilters(both, f!)).toBe(true);
+            expect(matchesFilters(one, f!)).toBe(false);
+        }
+        expect(parseQuery('[a:x] [a:y] [a:z]').filters!.frontmatter).toEqual({ a: ['x', 'y', 'z'] });
+        expect(parseQuery('[constructor:x]').filters!.frontmatter).toEqual({ constructor: 'x' });
     });
 
     it('missing key rejected', () => {
@@ -928,7 +955,7 @@ describe('matchesFilters / list-valued properties (audit R2 #3)', () => {
     });
 
     it('wikilink list elements stay substring-matchable through toBindForm', () => {
-        const chunk = makeChunk({ metadata: { properties: { relatedPages: ['[[Notes/People/Alex Goel|Alex]]'] } } });
+        const chunk = makeChunk({ metadata: { properties: { relatedPages: ['[[Notes/People/Alex Chen|Alex]]'] } } });
         expect(matchesFilters(chunk, filters({ frontmatter: { relatedpages: 'alex' } }))).toBe(true);
     });
 

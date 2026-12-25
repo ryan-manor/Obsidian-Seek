@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { quantizeInt8, dequantizeInt8, type QuantVec } from './quant';
+import { quantizeInt8, dequantizeInt8, cosineInt8Rows, cosineInt8Vecs, type QuantVec } from './quant';
 import { buildResidentRerankBlock, alignCandidate } from './search';
 import { cosineScores } from './ranker';
 import type { ChunkMeta } from './types';
@@ -25,13 +25,13 @@ function unitVec(rnd: () => number): Float32Array {
     return v;
 }
 
-// Exactly what getEmbeddingsByIds returns for a stored record (index-store.ts).
+// A stored record as fp32: the reference both scoring paths must match.
 function idbDequant(rec: QuantVec): Float32Array {
     return dequantizeInt8(rec.q, rec.s);
 }
 
 describe('buildResidentRerankBlock — resident dequant is bit-identical to the IDB path', () => {
-    it('dequantizes each row byte-for-byte identically to getEmbeddingsByIds', () => {
+    it('dequantizes each row byte-for-byte identically to the stored record', () => {
         const rnd = lcg(11);
         const ids: string[] = [];
         const recs: QuantVec[] = [];
@@ -151,52 +151,65 @@ function metaChunk(note_path: string, opts: { lexicalOnly?: boolean } = {}): Chu
 }
 
 // ── alignCandidate — the S2 align loop's degrade-not-drop decision ──────────
-// A candidate whose fp32 row is missing/mismatched (getEmbeddingsByIds' `null`,
-// or a half-migrated/corrupted store) used to be dropped outright, even when
+// A candidate whose stored vector is missing/mismatched (no row in the embeddings
+// store, or a half-migrated/corrupted one) used to be dropped outright, even when
 // BM25 ranked it first. It must instead degrade to the SAME lexical-only floor
 // ranker.ts applies to body-less title-only chunks — see the callsite comment
 // in search.ts.
 describe('alignCandidate', () => {
-    it('passes a chunk with a valid, dimension-matching fp32 row through unchanged', () => {
+    it('passes a chunk with a stored row of the query dimension through unchanged', () => {
         const ch = metaChunk('good.md');
-        const v = new Float32Array(384).fill(0.1);
-        const result = alignCandidate(ch, v, 384);
-        expect(result).not.toBeNull();
-        expect(result!.missingFp32).toBe(false);
-        expect(result!.chunk).toBe(ch); // same reference — no copy when the row is fine
+        expect(alignCandidate(ch, 384, 384)).toBe(ch); // same reference — no copy when the row is fine
     });
 
-    it('degrades (not drops) a candidate whose fp32 row is null', () => {
+    it('degrades (not drops) a candidate with no row, or one of another dimension', () => {
         const ch = metaChunk('missing-vec.md');
-        const result = alignCandidate(ch, null, 384);
-        expect(result).not.toBeNull();               // NOT dropped
-        expect(result!.missingFp32).toBe(true);
-        expect(result!.chunk.lexicalOnly).toBe(true); // routed to the degradation floor
-        expect(result!.chunk.note_path).toBe('missing-vec.md'); // still the real candidate
-    });
-
-    it('degrades a candidate whose fp32 row has the wrong dimension (corruption/half-migration)', () => {
-        const ch = metaChunk('bad-dim.md');
-        const v = new Float32Array(128).fill(0.1); // wrong dim vs. a 384-d query
-        const result = alignCandidate(ch, v, 384);
-        expect(result!.missingFp32).toBe(true);
-        expect(result!.chunk.lexicalOnly).toBe(true);
+        for (const dim of [undefined, 128]) {
+            const got = alignCandidate(ch, dim, 384);
+            expect(got.lexicalOnly).toBe(true);
+            expect(got.note_path).toBe('missing-vec.md');
+        }
     });
 
     it('never mutates the caller\'s chunk object when degrading', () => {
         const ch = metaChunk('shared.md'); // as if shared with orderedChunks across queries
-        alignCandidate(ch, null, 384);
+        alignCandidate(ch, undefined, 384);
         expect(ch.lexicalOnly).toBeUndefined(); // the original must stay untouched
     });
 
     it('preserves an already-lexicalOnly chunk\'s flag when its row is also missing', () => {
         const ch = metaChunk('title-only.md', { lexicalOnly: true });
-        const result = alignCandidate(ch, null, 384);
-        expect(result!.chunk.lexicalOnly).toBe(true);
+        expect(alignCandidate(ch, undefined, 384).lexicalOnly).toBe(true);
+    });
+});
+
+// ── the int8 kernels score the exact doubles that dequantize + cosineScores did ──
+describe('cosineInt8Rows / cosineInt8Vecs', () => {
+    it('match cosineScores over dequantized rows bit for bit, for every remainder of four', () => {
+        const rnd = lcg(44);
+        const recs = Array.from({ length: 40 }, () => quantizeInt8(unitVec(rnd)));
+        const block = new Int8Array(recs.length * DIM);
+        recs.forEach((r, i) => block.set(r.q, i * DIM));
+        const scales = Float64Array.from(recs, r => r.s);
+        const q = unitVec(rnd);
+        for (let n = 0; n <= 9; n++) {
+            const rows = Array.from({ length: n }, () => Math.floor(rnd() * recs.length));
+            const want = cosineScores(q, rows.map(i => dequantizeInt8(recs[i].q, recs[i].s)));
+            expect(cosineInt8Rows(q, block, scales, rows)).toEqual(want);
+            expect(cosineInt8Vecs(q, rows.map(i => recs[i]))).toEqual(want);
+        }
     });
 
-    it('drops the candidate only when there is no chunk metadata at all', () => {
-        expect(alignCandidate(undefined, new Float32Array(384), 384)).toBeNull();
-        expect(alignCandidate(null, new Float32Array(384), 384)).toBeNull();
+    it('scores a row past the end of the block 0, not NaN', () => {
+        const rnd = lcg(6);
+        const r = quantizeInt8(unitVec(rnd));
+        const got = cosineInt8Rows(unitVec(rnd), r.q, Float64Array.from([r.s]), [0, 1, 2, 3, 4]);
+        expect(got[0]).not.toBe(0);
+        expect([...got.slice(1)]).toEqual([0, 0, 0, 0]);
+    });
+
+    it('scores a missing or wrong-dimension row 0', () => {
+        const q = unitVec(lcg(5));
+        expect([...cosineInt8Vecs(q, [null, quantizeInt8(new Float32Array(128).fill(0.1))])]).toEqual([0, 0]);
     });
 });

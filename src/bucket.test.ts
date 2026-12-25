@@ -63,3 +63,13 @@ describe('WGSL_MAX_ROWS (Seek engine GPU sizing)', () => {
         expect(WGSL_MAX_ROWS).toBeGreaterThanOrEqual(Math.max(...SEQ_BUCKETS));
     });
 });
+
+describe('packedFlushBefore (EG2 packed single buffer)', () => {
+    it('flushes before a chunk would overflow the row or sequence cap', async () => {
+        const { packedFlushBefore } = await import('./search');
+        expect(packedFlushBefore(0, 0, 600, 1024, 32)).toBe(false);     // empty buffer never flushes
+        expect(packedFlushBefore(900, 5, 124, 1024, 32)).toBe(false);   // exactly fills
+        expect(packedFlushBefore(900, 5, 125, 1024, 32)).toBe(true);    // would overflow rows
+        expect(packedFlushBefore(320, 32, 10, 1024, 32)).toBe(true);    // sequence cap
+    });
+});

@@ -15,10 +15,14 @@ import {
     calibratedConfidence,
     VecReservoir,
     matchStrength,
+    matchSignals,
+    KEYWORD_KEEP, passesMatchFloor,
+    scaledMatchStrength,
     MIN_BG_SAMPLE,
     CONF_Z0,
     CONF_ZSCALE,
 } from './dense-stats';
+import { JINA_BUILDS, ML97_GBQ4 } from './model-registry';
 
 // Seeded LCG in [0,1) — same generator family as quant.test, so reservoir and
 // pair sampling are reproducible across runs (no Math.random in assertions).
@@ -258,5 +262,50 @@ describe('matchStrength (display-only combine)', () => {
     it('stays within [0,1] even if bm25_norm overshoots 1', () => {
         expect(matchStrength(1, 1.4, A)).toBe(1);
         expect(matchStrength(0, 0, A)).toBe(0);
+    });
+});
+
+describe('per-model match evidence (floor + Matching %)', () => {
+    const S = JINA_BUILDS.bc12full.matchScale!;
+    const row = (denseRaw: number, bm25 = 0, titleCoverage = 0, lexicalOnly = false) => ({ denseRaw, bm25, titleCoverage, lexicalOnly });
+
+    it('is set for the bc12 builds only', () => {
+        expect(JINA_BUILDS.bc12.matchScale).toEqual(S);
+        expect(JINA_BUILDS[''].matchScale).toBeUndefined();
+        expect(ML97_GBQ4.matchScale).toBeUndefined();
+    });
+
+    it('drops weak rows and keeps ones a keyword or title match lifts over the floor', () => {
+        expect(passesMatchFloor(row(0.374), S)).toBe(false);
+        expect(passesMatchFloor(row(0.375), S)).toBe(true);
+        expect(passesMatchFloor(row(0.33, 0.2), S)).toBe(true);
+        expect(passesMatchFloor(row(0.3, 0.2), S)).toBe(false);
+        expect(passesMatchFloor(row(0.1, 0, 0.6), S)).toBe(true);
+    });
+
+    it('keeps a strong keyword match whatever its evidence', () => {
+        expect(passesMatchFloor(row(0, KEYWORD_KEEP), S)).toBe(true);
+        expect(passesMatchFloor(row(0, KEYWORD_KEEP - 0.01), S)).toBe(false);
+    });
+
+    it('keeps a lexical-only row on any keyword or title match, whatever its cosine', () => {
+        expect(passesMatchFloor(row(0, 0.05, 0, true), S)).toBe(true);
+        expect(passesMatchFloor(row(0, 0, 0.2, true), S)).toBe(true);
+        expect(passesMatchFloor(row(0.9, 0, 0, true), S)).toBe(false);
+    });
+
+    it('reads 50% at the midpoint, 13% at the floor, and rises with each signal', () => {
+        expect(scaledMatchStrength(row(S.mid), S)).toBeCloseTo(0.5, 6);
+        expect(scaledMatchStrength(row(S.floor), S)).toBeCloseTo(0.13, 2);
+        const base = scaledMatchStrength(row(0.4), S);
+        expect(scaledMatchStrength(row(0.4, 0.5), S)).toBeGreaterThan(base);
+        expect(scaledMatchStrength(row(0.4, 0, 0.5), S)).toBeGreaterThan(base);
+        expect(scaledMatchStrength(row(0, 1.4, 0, true), S)).toBe(1);
+    });
+
+    it('divides the title weight back out, and survives it being off', () => {
+        const r = { ranking_signals: { dense: 0, bm25: 0.3, hybrid: 0, recency: 0, title_boost: 0.125, denseRaw: 0.5 } };
+        expect(matchSignals(r, 0.25).titleCoverage).toBeCloseTo(0.5, 6);
+        expect(matchSignals(r, 0).titleCoverage).toBe(0);
     });
 });

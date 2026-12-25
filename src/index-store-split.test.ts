@@ -9,7 +9,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { IndexStore } from './index-store';
-import { dequantizeInt8, type QuantVec } from './quant';
+import { type QuantVec } from './quant';
 import { embedInput } from './token-budget';
 import type { Chunk } from './types';
 
@@ -154,12 +154,10 @@ describe('v8 store split — chunk_meta / chunk_body read+write contract', () =>
         expect(m.has('zzz')).toBe(false);
     });
 
-    it('getEmbeddingsByIds dequantizes from the split stores', async () => {
+    it('getQuantByIds returns the stored int8 rows', async () => {
         const { store, db } = attach();
         await store.putBatch([chunk('a', 'AA')], [vec(7)]);
-        const got = await store.getEmbeddingsByIds(['a']);
-        const stored = db._stores.embeddings.map.get('a') as QuantVec;
-        expect(Array.from(got[0]!)).toEqual(Array.from(dequantizeInt8(stored.q, stored.s)));
+        expect(await store.getQuantByIds(['a', 'zz'])).toEqual([db._stores.embeddings.map.get('a'), null]);
     });
 
     it('deleteFile clears chunk_meta + chunk_body + vectors + file record', async () => {

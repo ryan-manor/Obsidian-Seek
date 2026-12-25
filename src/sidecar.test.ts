@@ -8,7 +8,6 @@
 import { describe, it, expect } from 'vitest';
 import type { DataAdapter } from 'obsidian';
 import { quantizeInt8 } from './quant';
-import { packSignBits } from './binary';
 import {
     appendTombstone,
     bm25PathFor,
@@ -36,7 +35,6 @@ import {
     withDirLock,
     MAX_VECTORS_PER_SHARD,
     Q_BYTES,
-    SIGN_BYTES,
     SIDECAR_FORMAT,
     VEC_BYTES,
     type TierBytes,
@@ -124,9 +122,7 @@ const DIR = '.obsidian/plugins/seek/index';
 function tiers(seed: number): TierBytes {
     const q = new Int8Array(Q_BYTES);
     for (let i = 0; i < Q_BYTES; i++) q[i] = (((seed * 31 + i) % 255) - 127) as number;
-    const sign = new Uint8Array(SIGN_BYTES);
-    for (let i = 0; i < SIGN_BYTES; i++) sign[i] = (seed + i * 7) & 0xff;
-    return { q, s: 0.001 + seed * 1e-5, sign };
+    return { q, s: 0.001 + seed * 1e-5 };
 }
 
 // A minimal valid SidecarMeta for a device (content is irrelevant to enumeration;
@@ -136,9 +132,8 @@ function meta(dev: string): SidecarMeta {
 }
 
 function tiersEqual(a: TierBytes, b: TierBytes): boolean {
-    if (a.s !== b.s || a.q.length !== b.q.length || a.sign.length !== b.sign.length) return false;
+    if (a.s !== b.s || a.q.length !== b.q.length) return false;
     for (let i = 0; i < a.q.length; i++) if (a.q[i] !== b.q[i]) return false;
-    for (let i = 0; i < a.sign.length; i++) if (a.sign[i] !== b.sign[i]) return false;
     return true;
 }
 
@@ -171,6 +166,23 @@ describe('record codec', () => {
         expect(tiersEqual(decodeRecord(buf.buffer, VEC_BYTES), b)).toBe(true);
     });
 
+    it('a record is q + scale + CRC, with no sign tier', () => {
+        expect(SIDECAR_FORMAT).toBe(4);
+        expect(VEC_BYTES).toBe(Q_BYTES + 8 + 4);
+    });
+
+    it('never decodes a format-3 shard, whatever record its jsonl points at', () => {
+        // Format 3 was [q | s | sign:ceil(dim/8) | crc]. The CRC slot now lands on sign bytes.
+        const oldStride = Q_BYTES + 8 + ((Q_BYTES + 7) >> 3) + 4;
+        const shard = new Uint8Array(oldStride * 4);
+        for (let r = 0; r < 4; r++) {
+            const t = tiers(r + 1);
+            shard.set(encodeRecord(t).subarray(0, Q_BYTES + 8), r * oldStride);
+            for (let i = 0; i < Q_BYTES; i++) if (t.q[i] >= 0) shard[r * oldStride + Q_BYTES + 8 + (i >> 3)] |= 1 << (i & 7);
+        }
+        for (let r = 0; r < 4; r++) expect(() => decodeRecord(shard.buffer, r * oldStride)).toThrow(/CRC/);
+    });
+
     it('isOffsetInRange guards the trailing record', () => {
         const size = VEC_BYTES * 3;
         expect(isOffsetInRange(size, VEC_BYTES * 2)).toBe(true);
@@ -179,13 +191,13 @@ describe('record codec', () => {
     });
 
     it('encodeRecord rejects wrong tier lengths', () => {
-        expect(() => encodeRecord({ q: new Int8Array(8), s: 1, sign: new Uint8Array(SIGN_BYTES) })).toThrow();
+        expect(() => encodeRecord({ q: new Int8Array(8), s: 1 })).toThrow();
     });
 
     it('decodeRecord asserts the stored dim — a stride mismatch fails loud (F9)', () => {
         const enc = encodeRecord(tiers(7));
         expect(() => decodeRecord(enc.buffer as ArrayBuffer, 0)).not.toThrow();        // default dim round-trips
-        expect(() => decodeRecord(enc.buffer as ArrayBuffer, 0, 768)).toThrow(/dim/);  // wrong stride → refuse to mis-slice
+        expect(() => decodeRecord(enc.buffer as ArrayBuffer, 0, Q_BYTES / 2)).toThrow(/dim/);  // wrong stride → refuse to mis-slice
     });
 
     it('decodeRecord rejects a CRC-corrupt record (GAP-1)', () => {
@@ -212,24 +224,22 @@ describe('record codec', () => {
 // ---- tier fidelity: the sidecar payload must equal what IndexStore persists ----
 
 describe('tier fidelity (IDB ↔ sidecar)', () => {
-    it('encode(commitFile-derived tiers) → decode reproduces quantizeInt8 + packSignBits exactly', () => {
+    it('encode(commitFile-derived tiers) → decode reproduces quantizeInt8 exactly', () => {
         // Mirror what search.ts commitFile derives from an fp32 vector, then push
         // it through the sidecar codec. Decoded tiers must equal the IDB tiers
         // byte-for-byte — that is what makes hydration a verbatim copy.
         const v = new Float32Array(Q_BYTES);
         for (let i = 0; i < Q_BYTES; i++) v[i] = Math.sin(i * 0.37) * (i % 11 === 0 ? -1 : 1); // includes near-zero + sign flips
         const q = quantizeInt8(v); // QuantVec {q, s} — the IDB rerank tier
-        const sign = packSignBits(v); // Uint8Array — the IDB candidate tier (from TRUE fp32)
 
-        const enc = encodeRecord({ q: q.q, s: q.s, sign });
+        const enc = encodeRecord(q);
         const dec = decodeRecord(enc.buffer as ArrayBuffer, 0);
 
-        // q, sign, AND the scale are byte-identical — the scale is stored at full
+        // q AND the scale are byte-identical — the scale is stored at full
         // float64 width so a hydrated peer dequantizes with the exact same scale
         // IndexedDB holds locally (no f32-truncation divergence across devices).
         expect(dec.s).toBe(q.s);
         expect([...dec.q]).toEqual([...q.q]);
-        expect([...dec.sign]).toEqual([...sign]);
     });
 });
 
@@ -366,12 +376,19 @@ describe('listSidecarDeviceIds (reap enumeration)', () => {
         expect(await listSidecarDeviceIds(a, DIR)).toEqual(['desktop-orphan']);
     });
 
+    it('finds a device by its BM25 artifact alone, in either form', async () => {
+        const a = adapter();
+        await a.write(bm25PathFor(DIR, 'desktop-new'), '');
+        await a.write(`${DIR}/bm25.desktop-old.json.gz`, '');
+        expect(await listSidecarDeviceIds(a, DIR)).toEqual(['desktop-new', 'desktop-old']);
+    });
+
     it('excludes conflict copies and .tmp leftovers (same strict patterns as the scanners)', async () => {
         const a = adapter();
         await appendOne(a, DIR, 'desktop-aaa', 'c1', tiers(1), 1);
         await a.write(`${DIR}/meta.desktop-aaa 2.json`, '{}');     // conflict copy (space)
         await a.write(`${DIR}/meta.desktop-bbb.json.tmp`, '{}');   // crashed atomic meta write
-        await a.write(`${DIR}/bm25.desktop-ccc.json.gz.tmp`, '');  // crashed atomic bm25 write
+        await a.write(`${DIR}/bm25.desktop-ccc.bin.gz.tmp`, '');  // crashed atomic bm25 write
         expect(await listSidecarDeviceIds(a, DIR)).toEqual(['desktop-aaa']);
     });
 
@@ -1186,8 +1203,8 @@ describe('append-only shards (1A)', () => {
 // single-writer jsonl alone — and must leave dense shards byte-untouched.
 describe('coalesceSmallShards', () => {
     const DEV = 'desktop-aaa';
-    // 600 records × 444 B ≈ 260 KB — crosses the 256 KB default small threshold.
-    const BIG_N = 600;
+    // Enough records to cross the 256 KB default small threshold.
+    const BIG_N = Math.ceil((256 * 1024) / VEC_BYTES) + 10;
 
     async function buildMixedSidecar(a: DataAdapter) {
         // One dense shard (seq 0) from a bulk pass…

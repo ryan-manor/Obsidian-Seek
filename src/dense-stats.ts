@@ -1,57 +1,35 @@
-// Corpus-level dense-cosine background statistics for the corpus-AGNOSTIC
-// display calibration + answerability gate.
+// Corpus background statistics of the dense cosine, and the relevance read shown per result.
 //
-// The dense embedding space is strongly anisotropic (granite-r2: mean pairwise
-// cosine ~0.76 on this author's corpus, corpus mean-vector norm ~0.87 on unit
-// vectors). A raw cosine of 0.80 is therefore meaningless out of context — it
-// could be an excellent match or pure background floor. These two scalars LOCATE
-// that floor, so query time can express any cosine as a corpus-normalized
-// z-score  z = (cos − mean)/std  that is unitless and transfers across vaults
-// and encoders. A z-threshold shipped as a constant stays corpus-agnostic
-// because the per-corpus floor is divided out here, the same way BM25 IDF is
-// fit per corpus rather than baked in.
+// The embedding space can be strongly anisotropic: unrelated texts already have a high cosine, so a raw 0.80
+// can be an excellent match or pure background. mean and std locate that floor, and
+// z = (cos - mean) / std is comparable across vaults and encoders.
 //
-// These are NOT a ranking input. We measured (2026-06-16) that folding a
-// background-relative rescale into fusion HURT nDCG@10 by −0.0135 (the upper
-// clamp flattens genuine top matches), so the stats feed display + gate only.
-// Computed once per FULL reindex (see search.ts embedAndCommitFiles); a delta
-// carries the prior values forward — they are coarse corpus globals a few
-// changed files barely move.
+// Never a ranking input: rescaling by the background in fusion hurts, because the clamp flattens the top
+// matches. Computed when a pass or rebuild sees the whole corpus; a delta carries the prior values,
+// which a few changed files barely move.
+
+import { titleNavCoverage } from './fusion';
+import type { ScoredChunk } from './types';
 
 export interface DenseBgStats {
     mean: number;   // mean off-diagonal doc-doc cosine (closed form, exact)
     std: number;    // std of off-diagonal doc-doc cosine (bounded random sample)
 }
 
-// Below this many indexed vectors the background estimate is too noisy to
-// calibrate against, so calibration stays OFF (raw scores shown) until a real
-// corpus exists. Set from a measured noise floor, NOT a guess: subsampling N
-// vectors from the granite-regime corpus 3000× and propagating (μ,σ) wobble
-// into the displayed % (match_strength_noise.py, 2026-06-19) shows the noise
-// is finite-corpus estimator variance (the 8k-pair σ Monte-Carlo is ~13% of
-// it), decaying smoothly as ~1/√N with no cliff. At N=200 a genuine strong
-// match (~90%) has a 90%-band of ±2pp and the 50% midpoint ±3.5pp — below
-// display resolution; σ is also stable to its last significant digit (≤0.001)
-// by N≈250. 500 was ~2–3× conservative. Floor at 200; below it the midpoint
-// band approaches ~10pp, so a precise % would start to over-claim.
+// Below this many vectors the estimate is too noisy to show as a precise %, so calibration stays off.
+// The noise is finite-corpus variance, decays as about 1/sqrt(N), and at 200 is below display resolution.
 export const MIN_BG_SAMPLE = 200;
 
-// Reservoir size (uniform sample of corpus vectors retained for the σ estimate)
-// and number of random pairs drawn from it. 4096 vectors is a solid uniform
-// sample; ~8k pairs over them gives a σ stable to the last reported digit. Both
-// are a rounding-error cost against the embed pass that produced the vectors.
+// Corpus vectors kept for the std estimate, and the number of random pairs drawn from them. Enough for a std
+// that is stable to its last reported digit, at negligible cost beside embedding.
 export const BG_RESERVOIR = 4096;
 export const BG_PAIR_SAMPLE = 8000;
 
-// μ closed form. For L2-normalized vectors the mean off-diagonal cosine is an
-// EXACT function of the corpus mean vector's norm — no pair enumeration needed:
+// Exact mean off-diagonal cosine from the norm of the mean vector, for L2-normalized vectors:
 //
-//     μ = (N·‖v̄‖² − 1) / (N − 1),     v̄ = (1/N) Σ vᵢ
+//     mean = (N*|v|^2 - 1) / (N - 1),     v = (1/N) * sum of v_i
 //
-// Derivation: ‖v̄‖² = (1/N²) Σᵢ Σⱼ vᵢ·vⱼ = (1/N²)(N + Σ_{i≠j} vᵢ·vⱼ). The diagonal
-// contributes exactly N (unit vectors), so Σ_{i≠j} = N²‖v̄‖² − N and the
-// off-diagonal mean is that over N(N−1). Verified on the live personal corpus:
-// this route gives 0.75991 vs a 300k-pair sample's 0.75987.
+// because |v|^2 = (1/N^2)(N + sum over i != j of v_i.v_j): the diagonal contributes exactly N.
 export function bgMeanFromSum(sum: Float64Array, n: number): number {
     if (n < 2) return 0;
     let normSq = 0;
@@ -62,11 +40,8 @@ export function bgMeanFromSum(sum: Float64Array, n: number): number {
     return (n * normSq - 1) / (n - 1);
 }
 
-// σ from a bounded random-pair sample. The exact σ would need the full Gram
-// matrix (O(N²)); the std of a few thousand random off-diagonal pairs converges
-// to it within the last significant digit (test corpus: n=2000 pairs → err
-// < 0.002). `rand` is injectable so tests are deterministic. Population std
-// (÷ m), matching the closed-form μ's full-population semantics.
+// Std from a bounded sample of random pairs (the exact value needs all N^2). Population std (divided by m),
+// like the mean. `rand` is injectable so tests are deterministic.
 export function bgStdSampled(
     vecs: Float32Array[],
     pairs: number,
@@ -89,8 +64,7 @@ export function bgStdSampled(
     return Math.sqrt(Math.max(0, s2 / m - mean * mean));
 }
 
-// The whole index-time decision in one pure, testable place. Returns null when
-// the corpus is below MIN_BG_SAMPLE (→ calibration disabled, raw scores shown).
+// Null when the corpus is below MIN_BG_SAMPLE: calibration is then off.
 export function denseBgStats(
     sum: Float64Array,
     n: number,
@@ -102,19 +76,12 @@ export function denseBgStats(
     return { mean: bgMeanFromSum(sum, n), std: bgStdSampled(reservoir, pairs, rand) };
 }
 
-// ---- Display-only confidence (query-side consumer) -------------------------
-// Express a raw cosine as a 0..1 confidence RELATIVE TO THIS CORPUS's background,
-// via the same z = (cos − mean)/std, squashed through a fixed logistic. DISPLAY
-// ONLY — never a ranking input (folding a background rescale into fusion measured
-// −0.0135 nDCG@10). The point it solves: anisotropy bunches every raw cosine into
-// a ~0.04-wide band (0.74–0.80 on granite-r2), so the raw number looks identical
-// for a great match and a mediocre one; dividing out the corpus background spreads
-// them into a readable %. The 2026-06-16 held-out-gold study showed the ABSOLUTE
-// z of a true match is corpus-dependent (personal z~3, code z~6), so this is an
-// honest WITHIN-vault confidence, NOT a cross-vault answerability claim — it ships
-// as a diagnostic, not a hard gate. The two constants are display-aesthetic (they
-// reshape an already corpus-normalized z into a %), not tuned to any corpus.
-export const CONF_Z0 = 2.0;       // z mapped to 50% — ~2σ above background
+// ---- Display-only confidence ----
+// A raw cosine as a 0..1 confidence relative to this corpus's background: z squashed through a fixed
+// logistic. Raw cosines bunch in a narrow band, so great and mediocre matches look alike without it.
+// The z of a true match depends on the corpus, so this is a WITHIN-vault confidence, not an answerability
+// gate. The two constants only shape the displayed %.
+export const CONF_Z0 = 2.0;       // z mapped to 50%: ~2σ above background
 export const CONF_ZSCALE = 0.9;   // logistic softness; ±1σ ≈ 75%/25% around z0
 
 export function calibratedConfidence(cos: number, mean: number, std: number): number {
@@ -123,51 +90,75 @@ export function calibratedConfidence(cos: number, mean: number, std: number): nu
     return 1 / (1 + Math.exp(-(z - CONF_Z0) / CONF_ZSCALE));
 }
 
-// ---- Match strength: the single user-facing relevance read --------------------
-// One human-interpretable 0..1 number per result, fusing the two SEPARATELY-
-// calibrated arms the same way fusion weights them (denseWeight α) but with
-// recency EXCLUDED — it answers "how well does this match the query," not
-// "should it rank high." DISPLAY ONLY; ranking still uses the fused score incl.
-// recency (folding any background rescale into fusion measured −0.0135 nDCG@10),
-// so the % can and should diverge from rank order.
+// ---- Match strength: the relevance read for models without a MatchScale ----
+// One 0..1 number per result: strength = alpha*pDense + (1 - alpha)*pLex. DISPLAY ONLY. Recency is excluded:
+// it answers "how well does this match", not "should it rank high", so it may diverge from rank order.
 //
-//   strength = α·pDense + (1 − α)·pLex
+// pDense = calibratedConfidence, undefined without background stats.
+// pLex = bm25_norm in [0,1], already calibrated by the query bound at any corpus size.
 //
-// pDense = calibratedConfidence(denseRaw, μ, σ): the corpus-relative dense
-//   confidence; undefined on a sub-MIN_BG_SAMPLE / pre-stats index.
-// pLex = bm25_norm ∈ [0,1]: the TM2C2 bound-normalized lexical score, already
-//   self-calibrated (1.0 = perfect exact match of the query terms) — needs no
-//   background fit, so it is honest at any corpus size.
+// LINEAR, not noisy-OR: noisy-OR saturates, and one fuzzy hit with bm25_norm 1.0 would read 100%. Linear
+// lets a low dense confidence veto it.
 //
-// LINEAR, not noisy-OR. Noisy-OR saturates (a whole topical cluster reads ≥80%)
-// and any bm25_norm=1.0 fuzzy false-match pins it to 100% (a junk hit on a rare
-// high-IDF token reads "perfect"). The linear blend lets a low dense confidence
-// VETO a lexical false-positive, so junk fuzzy hits fall to ~(1−α).
-//
-// Returns null when there is NO calibrated dense arm — the caller then shows the
-// ordinal rank instead, never a miscalibrated number. The null check is FIRST so
-// a small corpus shows rank-only UNIFORMLY (lexical-only rows included), not a
-// confusing mix of % and rank in one list.
+// Returns null without a calibrated dense arm; the caller then shows the ordinal rank. The null check comes
+// FIRST so a small corpus shows rank for every row, not a mix of % and rank.
 export function matchStrength(
     pDense: number | undefined,
     pLex: number,
     alpha: number,
     lexicalOnly = false,
 ): number | null {
-    if (pDense == null) return null;   // uncalibrated corpus → caller shows rank
-    // A lexical-only chunk's dense vector is just its title (often a bare date);
-    // its cosine is not a meaningful semantic match, so the lexical arm is the
-    // whole story. (Only reached on a calibrated corpus — see the null gate.)
+    if (pDense == null) return null;   // uncalibrated corpus: caller shows rank
+    // A lexical-only chunk's vector is just its title, so its cosine is not a meaningful match.
     const raw = lexicalOnly ? pLex : alpha * pDense + (1 - alpha) * pLex;
     return raw < 0 ? 0 : raw > 1 ? 1 : raw;   // [0,1] guard against a bm25_norm > 1 edge
 }
 
-// Uniform fixed-size reservoir (Vitter's Algorithm R) over a stream of vectors.
-// Indexing commits files newest-first (recency-ordered), so a naive "keep the
-// first K" sample would be biased toward recently-edited notes; reservoir
-// sampling retains each vector with equal probability regardless of arrival
-// order, at O(cap) memory. Vectors are COPIED on retention so the sample can't
-// pin a larger shared embed-batch buffer alive past the index pass.
+// ---- Per-model match evidence: result floor + Matching % ----
+// Replaces matchStrength for models with a MatchScale. matchStrength scales a query-note cosine by note-note
+// background and caps a perfect keyword match at (1 - alpha), so correct top hits read low.
+//
+// Independent of the dense weight and of recency. The floor and the % read the same number; the floor only
+// removes rows and never reorders them.
+export interface MatchScale {
+    floor: number;   // evidence below this is not shown, unless the keywords match well (KEYWORD_KEEP)
+    mid: number;     // evidence shown as 50%
+    scale: number;   // logistic softness
+}
+export const EVIDENCE_BM25 = 0.30;
+export const EVIDENCE_TITLE = 0.55;
+// A bm25_norm this high keeps a row whatever its evidence. Mostly for half-typed words, whose query vector
+// means little. A lone half-typed word has no theoretical bound, so there it means "a quarter of the best
+// match" and the top keyword row always stays: changing the max fallback in fusion.ts theoreticalNormBm25
+// changes this cutoff.
+export const KEYWORD_KEEP = 0.25;
+
+export interface MatchSignals { denseRaw: number; bm25: number; titleCoverage: number; lexicalOnly?: boolean }
+
+export function matchSignals(r: Pick<ScoredChunk, 'ranking_signals' | 'lexicalOnly'>, navTitleBoost: number): MatchSignals {
+    const { denseRaw, bm25 } = r.ranking_signals;
+    return { denseRaw, bm25, titleCoverage: titleNavCoverage(r, navTitleBoost), lexicalOnly: r.lexicalOnly };
+}
+
+export function matchEvidence(m: MatchSignals): number {
+    return m.denseRaw + EVIDENCE_BM25 * m.bm25 + EVIDENCE_TITLE * m.titleCoverage;
+}
+
+// A lexical-only row has no usable cosine (body-less note, missing vector), so any
+// keyword or title match keeps it.
+export function passesMatchFloor(m: MatchSignals, s: MatchScale): boolean {
+    if (m.lexicalOnly) return m.bm25 > 0 || m.titleCoverage > 0;
+    return m.bm25 >= KEYWORD_KEEP || matchEvidence(m) >= s.floor;
+}
+
+export function scaledMatchStrength(m: MatchSignals, s: MatchScale): number {
+    if (m.lexicalOnly) return Math.min(1, Math.max(0, m.bm25));
+    return 1 / (1 + Math.exp(-(matchEvidence(m) - s.mid) / s.scale));
+}
+
+// Uniform fixed-size reservoir (Vitter's Algorithm R). Files commit newest-first, so keeping the first K
+// would bias the sample to recent notes. Vectors are COPIED so the sample can't keep a larger shared
+// embed-batch buffer alive.
 export class VecReservoir {
     readonly sample: Float32Array[] = [];
     private seen = 0;

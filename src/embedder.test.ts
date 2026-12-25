@@ -53,6 +53,7 @@ function fakeInitRunner() {
                 ready, error: ready ? null : 'boom', initMs: 1,
             };
         },
+        download: async () => {},
         load: async () => {
             if (!live) throw new Error('iframe not initialized');   // the real bug we're guarding
             if (failLoad) throw new Error('load boom');             // post-init load failure (ADJ-1 / retry)
@@ -99,6 +100,7 @@ function fakeRecycleRunner() {
                 ready: true, error: null, initMs: 1,
             };
         },
+        download: async () => {},
         load: async () => {
             if (!live) throw new Error('iframe not initialized');
             loadEntries++;
@@ -139,6 +141,7 @@ function fakeRecycleRunnerGatedInit() {
                 ready: true, error: null, initMs: 1,
             };
         },
+        download: async () => {},
         load: async () => {
             if (!live) throw new Error('iframe not initialized');
             loadCalls++;

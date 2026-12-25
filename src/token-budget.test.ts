@@ -26,7 +26,7 @@ import { readFileSync } from 'node:fs';
 import type { Chunk, ChunkMetadata } from './types';
 import {
     enforceTokenBudget, embedInput, overlapSeed, collapsePadding,
-    PAD_RUN_MIN, MAX_COLLAPSED_CHARS_PER_TOKEN, TOKEN_BUDGET, type CountTokens,
+    PAD_RUN_MIN, MAX_COLLAPSED_CHARS_PER_TOKEN, TOKEN_BUDGET, memoCounter, type CountTokens,
 } from './token-budget';
 import { chunkIdFor } from './chunker';
 import { parseAtoms, type Atom } from './atoms';
@@ -553,5 +553,16 @@ describe('splitChunk budgets against the embedded keyed composition (v12)', () =
             expect(r.counts[i]).toBeLessThanOrEqual(budget);
             expect(text).toContain('venue: marmalade observatory');
         });
+    });
+});
+
+describe('memoCounter', () => {
+    it('asks for each distinct text once and keeps the order of the answers', async () => {
+        const asked: string[][] = [];
+        const count = memoCounter(async ts => { asked.push(ts); return ts.map(t => t.length); });
+        expect(await count(['aa', 'b', 'aa'])).toEqual([2, 1, 2]);
+        expect(await count(['b', 'cccc'])).toEqual([1, 4]);
+        expect(await count(['aa'])).toEqual([2]);
+        expect(asked).toEqual([['aa', 'b'], ['cccc']]);
     });
 });

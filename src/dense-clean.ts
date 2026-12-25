@@ -1,37 +1,19 @@
-// Dense-channel text hygiene (Seek v8, 2026-06-28).
+// Text hygiene for the dense channel. A subword embedder spends pooling mass on URL, embed and HTML junk,
+// which dilutes a thin note, so markdown links and embeds collapse to the text a reader sees and URL/HTML
+// noise is stripped.
 //
-// The dense embed input is `title\n\ncontent\n\nsuffix` (token-budget.ts
-// embedInput). Before v8, the `content` (section body) and the heading text
-// folded into `title` were RAW markdown: inline URLs, image embeds and HTML
-// residue all fed straight into the pooled granite vector. A subword embedder
-// can't shatter a URL the way the BM25 delimiter class does (tokenize.ts) — it
-// just spends CLS-pooling mass on `https`/`com`/og:image junk, which on a thin
-// note dilutes the one value that matters.
+// The chunker applies this at the source, to section bodies and headings, so chunk_id and both channels
+// see the same cleaned text. Don't move it to embedInput: the embedded text could then change under an
+// unchanged chunk_id.
 //
-// This collapses markdown link/embed syntax to the text a reader actually sees
-// and strips URL/HTML noise — mirroring the GOAL the BM25 channel reaches by
-// fragmentation (scheme/TLD dropped) but in a form an embedder can read. The
-// chunker applies it at the source to BOTH the section body and each heading
-// (decision 2026-06-28: clean once, so the cleaned bytes are what chunk_id
-// hashes and what BOTH channels index — not a dense-only embedInput pass that
-// would reintroduce the chunk_id staleness the denseSuffix-in-id comment
-// fixes).
-//
-// Wikilinks use Obsidian's RENDERED-display rule ([[t|alias]] -> alias),
-// deliberately NOT prop-normalize's canonical-basename rule (toDisplayForm):
-// body/heading text is prose the reader sees, so the alias is the right surface
-// form. The dense SUFFIX keeps toDisplayForm because a property value is an
-// entity reference, not prose, and the basename is its canonical key. The two
-// rules diverge on purpose.
+// Wikilinks follow Obsidian's rendered display ([[t|alias]] -> alias), deliberately NOT toDisplayForm's
+// basename rule: body text is prose, while a property value is an entity reference whose canonical key
+// is the basename.
 
 import { parseAtoms } from './atoms';
 
-// Image/asset extensions whose embeds carry no readable text — the file name
-// ("Pasted image 20260628.png", an og:image path) is junk, so the whole embed
-// drops to ''. SINGLE SOURCE OF TRUTH for asset-extension detection: chunker.ts's
-// suffix shape-gate imports this directly (no cycle — chunker already imports
-// this module) instead of keeping its own copy, so the two can't drift apart
-// the way they did pre-2026-07-02 ($ end-anchor vs \b word-boundary).
+// Extensions whose embeds carry no readable text, so the whole embed drops to ''. The single definition:
+// chunker.ts's suffix gate imports it.
 export const ASSET_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|tiff?|pdf|mp4|mov|webm|mkv|mp3|m4a|wav|zip)$/i;
 
 // Order is load-bearing (see cleanDenseText): each EMBED form is collapsed
@@ -46,9 +28,8 @@ const THEMATIC_RE   = /^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$/gm; // --- *** ___ 
 const BARE_URL_RE   = /\bhttps?:\/\/[^\s)<>\]]+/gi;// a standalone URL run
 const AUTOLINK_RE   = /<(https?:\/\/[^>\s]+)>/gi;  // <https://…> — HTML_TAG_RE would eat it
 
-// ![[…]] embed -> the text a reader sees. Alias wins; otherwise the target
-// basename (heading/block ref dropped), UNLESS the target is an image/asset, in
-// which case the embed renders a file with no readable text and drops entirely.
+// ![[...]] embed to the text a reader sees: the alias, else the target basename without heading/block ref,
+// else '' for an image or asset.
 function embedDisplay(inner: string): string {
     const bar = inner.indexOf('|');
     if (bar !== -1) return inner.slice(bar + 1).trim();   // ![[note|disp]] -> disp
@@ -58,8 +39,7 @@ function embedDisplay(inner: string): string {
     return (segs[segs.length - 1] ?? '').trim();          // ![[Some Note]] -> Some Note
 }
 
-// [[…]] link -> rendered display (alias if present, else target basename). Case
-// preserved; downstream tokenizers lowercase.
+// [[...]] link to its display text: the alias, else the target basename. Case is preserved.
 function wikiDisplay(inner: string): string {
     const bar = inner.indexOf('|');
     if (bar !== -1) return inner.slice(bar + 1).trim();   // [[t|alias]] -> alias
@@ -68,11 +48,8 @@ function wikiDisplay(inner: string): string {
     return (segs[segs.length - 1] ?? '').trim();          // basename
 }
 
-// A bare URL -> its readable words. Strip scheme, a leading www., the host's
-// final TLD label, and any ?query/#fragment; keep the host-sans-TLD label and
-// the path words as spaces. This preserves the place-name-in-URL recall
-// tokenize.ts documents ("…/100-198+E+5th+St+Garage" -> "E 5th St Garage")
-// while dropping the scheme/TLD/query junk a subword embedder would mangle.
+// A bare URL to its readable words: drops the scheme, www., the final TLD label, query and fragment. Path
+// words stay, because place names often appear only there (".../E+5th+St+Garage").
 function cleanUrl(url: string): string {
     let s = url.replace(/^https?:\/\//i, '').replace(/^www\./i, '');
     s = s.split(/[?#]/, 1)[0];                            // drop query + fragment
@@ -83,9 +60,7 @@ function cleanUrl(url: string): string {
     return `${host} ${path}`.replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
-// Collapse one run of markdown text to the plain prose a reader sees. No fence
-// awareness here — callers that pass multi-atom body text use cleanDenseBody,
-// which routes fenced code around this. Safe on a single line (headings).
+// One run of markdown to plain prose. NOT fence-aware: use cleanDenseBody for body text.
 export function cleanDenseText(md: string): string {
     if (!md) return md;
     return md
@@ -102,12 +77,9 @@ export function cleanDenseText(md: string): string {
         .trim();
 }
 
-// Fence-aware body cleaner. Code fences pass through VERBATIM — a URL or <tag>
-// inside a fenced code sample is content, not noise, and the code-retrieval eval
-// depends on it. Every other atom (paragraph, table, callout) is cleaned. Reuses
-// parseAtoms so "what is code" has one definition (the CommonMark fence rules in
-// atoms.ts), never a second drifting fence regex. Atoms rejoin on blank lines,
-// which is how the chunker's own splitter (token-budget.ts) reads them back.
+// Fence-aware body cleaner. Fenced code passes through VERBATIM, since a URL or <tag> in a code sample is
+// content. Uses parseAtoms so "what is code" has one definition. Atoms rejoin on blank lines, which is
+// how token-budget.ts reads them back.
 export function cleanDenseBody(md: string): string {
     if (!md) return md;
     return parseAtoms(md)
@@ -117,33 +89,21 @@ export function cleanDenseBody(md: string): string {
         .trim();
 }
 
-// ── Lexical reclamation (v10, 2026-07-02) ──────────────────────────────────
+// ---- Lexical reclamation ----
 //
-// cleanDenseText DROPS raw substrings the dense channel shouldn't see — but
-// pre-v8 those bytes were BM25-indexed, and seekTokenize fragmented them
-// symmetrically with queries: `theverge.com` as a query matched the URL in a
-// clipping's body. v8's clean-once decision silently removed them from the
-// lexical channel too (audit R2 finding 1). extractLinkTerms recovers exactly
-// those dropped substrings so the chunker can persist them (Chunk.link_terms)
-// for BM25 to fold back into the content field — dense input, chunk_id and
-// vectors stay untouched.
+// Recovers the substrings cleanDenseText drops (link targets, URLs) so the chunker can store them as
+// Chunk.link_terms for BM25: a `theverge.com` query must still match a URL in the body. Not embedded, not
+// hashed into chunk_id.
 //
-// The extraction is a REPLACEMENT CASCADE over the SAME regexes in the SAME
-// order as cleanDenseText, replacing each construct with its display form —
-// so every later pattern sees the identical intermediate text the cleaner
-// saw, and a construct can never double-contribute (a markdown link's URL is
-// consumed before the bare-URL pass runs). Dropped substrings are captured
-// verbatim: the standard analyzer then fragments them on the index side the
-// same way it fragments the query (glue tokens included), which is the whole
-// symmetry this restores. Duplicates are kept — pre-v8 a URL appearing twice
-// contributed tf twice.
+// It must run the SAME regexes in the SAME order as cleanDenseText, replacing each construct with its
+// display form, so no construct contributes twice (a link's URL is consumed before the bare-URL pass).
+// Text is kept verbatim so the analyzer fragments it as it does the query, and duplicates are kept for tf.
 export function extractLinkTerms(md: string): string {
     if (!md) return '';
     const dropped: string[] = [];
     const keep = (s: string) => { const t = s.trim(); if (t) dropped.push(t); };
-    // The dropped part of a wiki construct: everything the rendered display
-    // form loses — the pre-bar target for aliased links, the whole inner for
-    // asset embeds (display ''), the folder path / #heading fragment otherwise.
+    // What the display form of a wiki construct loses: the target of an aliased link, the whole inner
+    // text of an asset embed, else the folder path or #heading.
     const wikiDropped = (inner: string, display: string) => {
         const bar = inner.indexOf('|');
         const target = (bar !== -1 ? inner.slice(0, bar) : inner).trim();
@@ -168,9 +128,7 @@ export function extractLinkTerms(md: string): string {
     return dropped.join(' ');
 }
 
-// Fence-aware counterpart, mirroring cleanDenseBody: fenced code passes into
-// the BM25 content field verbatim already, so its URLs contribute nothing here
-// (capturing them again would double their tf).
+// Fenced code already reaches BM25 verbatim, so extracting its URLs again would double their tf.
 export function extractLinkTermsBody(md: string): string {
     if (!md) return '';
     return parseAtoms(md)

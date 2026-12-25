@@ -1,27 +1,14 @@
-// Recent searches: the last few COMMITTED queries, shown in the resting modal
-// (the otherwise-empty area under the query field).
+// Recent searches: the last few COMMITTED queries, shown in the resting modal. What counts as
+// committed is decided in search-modal.ts captureRecent.
 //
-// What counts as committed: opening a result, or closing the modal while
-// results are showing (a search answered by the snippet alone) — never the
-// debounced keystroke prefixes ("obsi", "obsid", …) whose searches fire while
-// the user is still typing. See search-modal.ts captureRecent for the hooks.
-//
-// Storage is per-device localStorage, NOT data.json: data.json syncs across
-// devices, and high-frequency writes there invite the iCloud clobber that
-// already forced the logs per-device. The caller's scope string embeds the
-// manifest id (a co-installed second Seek build keeps its own history — same
-// dual-install scoping as the index DB) and the vault scope (localStorage is
-// per-ORIGIN on iOS, shared across vaults — the forensics.ts trap). Same
-// construction and best-effort persistence posture as Forensics.
-//
-// Deliberately tiny: RECENTS_CAP entries stored, so removing a row just leaves
-// a shorter list — nothing backfills. No settings surface.
+// Per-device localStorage, NOT data.json: data.json syncs, and frequent writes there invite iCloud
+// clobbers. The caller's scope string must embed the manifest id (a second Seek build keeps its own
+// history) and the vault, because on iOS localStorage is per-ORIGIN and shared across vaults.
 
 const KEY_PREFIX = 'seek-recents:';
 export const RECENTS_CAP = 3;
 
-// Pure MRU push: trim, drop empties, case-insensitive dedup (the newest casing
-// wins), newest first, capped. Returns a new array — callers persist the result.
+// Newest first, capped, with case-insensitive dedup where the newest casing wins.
 export function pushRecent(list: readonly string[], query: string, cap = RECENTS_CAP): string[] {
     const q = query.trim();
     if (!q) return list.slice(0, cap);
@@ -29,27 +16,22 @@ export function pushRecent(list: readonly string[], query: string, cap = RECENTS
     return [q, ...list.filter(e => e.toLowerCase() !== norm)].slice(0, cap);
 }
 
-// Pure removal (the row's ✕): case-insensitive. The list only shrinks.
+// Case-insensitive removal.
 export function removeRecent(list: readonly string[], query: string): string[] {
     const norm = query.trim().toLowerCase();
     return list.filter(e => e.toLowerCase() !== norm);
 }
 
-// Pure ↑/↓ index math for the resting-state recent rows. From "nothing
-// highlighted" (-1) the first ↓ lands on the top row and the first ↑ on the
-// last (standard menu entry from either end); once engaged the index steps and
-// clamps at both ends — no wrap, matching the result list's keyboard model. An
-// empty list stays at -1 so the caller no-ops.
+// ↑/↓ index math for the recent rows. From -1 (nothing highlighted), ↓ lands on the first row and ↑
+// on the last; after that it clamps at both ends, like the result list.
 export function nextRecentIndex(current: number, dir: 1 | -1, count: number): number {
     if (count === 0) return -1;
     if (current < 0) return dir === 1 ? 0 : count - 1;
     return Math.min(Math.max(0, current + dir), count - 1);
 }
 
-// localStorage-backed store. All reads/writes are best-effort behind `usable`
-// (private mode, quota): recent searches are chrome, and must never break the
-// modal. A corrupt record is cleared so the store recovers next write instead
-// of being dead forever — mirroring Forensics.
+// Best-effort behind `usable` (private mode, quota): this must never break the modal. A corrupt
+// record is cleared, so the store recovers on the next write.
 export class RecentSearches {
     private key: string;
     private usable = true;

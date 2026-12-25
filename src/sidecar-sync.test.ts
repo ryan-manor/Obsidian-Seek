@@ -6,8 +6,9 @@
 import { describe, it, expect } from 'vitest';
 import type { DataAdapter } from 'obsidian';
 import type { Chunk } from './types';
-import type { QuantVec } from './quant';
-import { bulkAppend, shardPathFor, Q_BYTES, SIGN_BYTES, SIDECAR_FORMAT, type TierBytes } from './sidecar';
+import { quantizeInt8, type QuantVec } from './quant';
+import { packSignBits, signBitsFromInt8 } from './binary';
+import { bulkAppend, shardPathFor, Q_BYTES, SIDECAR_FORMAT, type TierBytes } from './sidecar';
 import { writeDeviceMeta } from './sidecar-meta';
 import { hydrateFromSidecar, rankAcceptedProducers, probePeerAhead, type ReChunkedNote, type HydrateDeps } from './sidecar-sync';
 
@@ -81,9 +82,7 @@ const EXPECT = { modelId: 'ml97', revision: null, chunkerVersion: 3, dim: 384 };
 function tiers(seed: number): TierBytes {
     const q = new Int8Array(Q_BYTES);
     for (let i = 0; i < Q_BYTES; i++) q[i] = (((seed * 17 + i) % 255) - 127) as number;
-    const sign = new Uint8Array(SIGN_BYTES);
-    for (let i = 0; i < SIGN_BYTES; i++) sign[i] = (seed + i) & 0xff;
-    return { q, s: Math.fround(0.01 + seed * 1e-4), sign };
+    return { q, s: Math.fround(0.01 + seed * 1e-4) };
 }
 
 function chunk(id: string, notePath: string): Chunk {
@@ -122,9 +121,9 @@ function makeDeps(a: FakeAdapter, live: NoteSpec[], overrides: Partial<HydrateDe
         expect: EXPECT,
         reChunk: async (): Promise<ReChunkedNote[]> => live.map(n => ({ notePath: n.path, mtimeMs: n.mtime, chunks: n.ids.map(id => chunk(id, n.path)) })),
         existingIds: async () => new Set(store.keys()),
-        putQuantized: async (chunks, t) => chunks.forEach((c, i) => store.set(c.chunk_id, t[i])),
-        putFileRecord: async rec => {
-            fileRecs.set(rec.note_path, rec);
+        putQuantized: async (chunks, t, files) => {
+            chunks.forEach((c, i) => store.set(c.chunk_id, t[i]));
+            for (const rec of files) fileRecs.set(rec.note_path, rec);
         },
         ...overrides,
     };
@@ -148,6 +147,23 @@ describe('hydrateFromSidecar', () => {
         expect(store.size).toBe(3);
         expect(fileRecs.get('a.md')!.chunk_ids).toEqual(['a1', 'a2']);
         expect(fileRecs.get('b.md')!.chunk_ids).toEqual(['b1']);
+    });
+
+    it('killed between batches: every chunk written so far has its file record, and the next run finishes', async () => {
+        const a = new FakeAdapter();
+        const notes: NoteSpec[] = Array.from({ length: 6 }, (_, i) => ({ path: `n${i}.md`, mtime: 1, ids: [`${i}a`, `${i}b`, `${i}c`] }));
+        await seedSidecar(a, 'desktop-aaa', notes);
+        const { deps, store, fileRecs } = makeDeps(a, notes, { batchSize: 4 });
+        const put = deps.putQuantized;
+        let calls = 0;
+        deps.putQuantized = async (...args) => { if (++calls === 3) throw new Error('killed'); await put(...args); };
+        await expect(hydrateFromSidecar(deps)).rejects.toThrow('killed');
+        expect([...fileRecs.values()].flatMap(f => f.chunk_ids).sort()).toEqual([...store.keys()].sort());
+        expect(store.size).toBe(12);
+        deps.putQuantized = put;
+        const r = await hydrateFromSidecar(deps);
+        expect(r.hydratedNotePaths).toEqual(['n4.md', 'n5.md']);
+        expect(fileRecs.size).toBe(6);
     });
 
     it('is idempotent: a warm index hydrates nothing', async () => {
@@ -513,5 +529,124 @@ describe('probePeerAhead', () => {
         const probe = await probePeerAhead(a as unknown as DataAdapter, DIR, EXPECT);
         expect(probe).toBe(hydrate.peerAhead);
         expect(probe).toBe(true);
+    });
+});
+
+// Cross-device reindex job (reindex-job.ts): a producer mid-rebuild is partial.
+describe('reindex job producers', () => {
+    const JOB = { id: 'desktop-new:2026-12-01T22:00:00.000Z', owner: 'desktop-new', startedAt: '2026-12-01T22:00:00.000Z', total: 100, done: 5, state: 'paused' as const };
+    const meta = (a: FakeAdapter, deviceId: string, over: Record<string, unknown>) =>
+        writeDeviceMeta(a as unknown as DataAdapter, DIR, { format: SIDECAR_FORMAT, ...EXPECT, deviceId, lastFullReindex: null, ...over });
+
+    it('never inherits calibration from a partial (mid-rebuild) producer, but still hydrates its chunks', async () => {
+        const a = new FakeAdapter();
+        await seedSidecar(a, 'mobile-old', [{ path: 'a.md', mtime: 100, ids: ['a1'] }]);
+        await meta(a, 'mobile-old', { lastFullReindex: '2026-11-30T17:33:45Z', bgMean: 0.26, bgStd: 0.15 });
+        await seedSidecar(a, 'desktop-new', [{ path: 'b.md', mtime: 200, ids: ['b1'] }]);
+        await meta(a, 'desktop-new', { bgMean: 0.34, bgStd: 0.21, reindexJob: JOB });
+        const { deps, store } = makeDeps(a, [
+            { path: 'a.md', mtime: 100, ids: ['a1'] },
+            { path: 'b.md', mtime: 200, ids: ['b1'] },
+        ]);
+        const r = await hydrateFromSidecar(deps);
+        expect(r.bgMean).toBeCloseTo(0.26, 6);
+        expect(store.has('b1')).toBe(true);
+    });
+
+    it('acceptProducer filters stale producers out of a rebuild without refusing them', async () => {
+        const a = new FakeAdapter();
+        await seedSidecar(a, 'mobile-old', [{ path: 'a.md', mtime: 100, ids: ['a1'] }]);
+        await seedSidecar(a, 'desktop-new', [{ path: 'b.md', mtime: 200, ids: ['b1'] }]);
+        await meta(a, 'desktop-new', { reindexJob: JOB });
+        const refused: string[] = [];
+        const { deps, store } = makeDeps(a, [
+            { path: 'a.md', mtime: 100, ids: ['a1'] },
+            { path: 'b.md', mtime: 200, ids: ['b1'] },
+        ]);
+        const r = await hydrateFromSidecar({
+            ...deps,
+            acceptProducer: m => m.reindexJob?.id === JOB.id,
+            onRefusedProducer: dev => refused.push(dev),
+        });
+        expect(store.has('b1')).toBe(true);
+        expect(store.has('a1')).toBe(false);
+        expect(r.refusedProducers).toBe(0);
+        expect(refused).toEqual([]);
+    });
+
+    it('rankAcceptedProducers accept drops a peer that predates the job', async () => {
+        const a = new FakeAdapter();
+        await seedSidecar(a, 'mobile-old', [{ path: 'a.md', mtime: 1, ids: ['a'] }]);
+        await meta(a, 'mobile-old', { lastFullReindex: '2026-11-30T17:33:45Z' });
+        const ranked = await rankAcceptedProducers(a as unknown as DataAdapter, DIR, EXPECT, { accept: m => m.reindexJob?.id === JOB.id });
+        expect(ranked).toEqual([]);
+    });
+
+    it('hydrates the same sign bits the embedding device stored, byte for byte', async () => {
+        const a = new FakeAdapter();
+        const notes = [{ path: 'a.md', mtime: 100, ids: ['a1', 'a2'] }];
+        // Many near-zero negatives, so fp32 signs and int8 signs really differ.
+        const vecs = [3, 4].map(seed => Float32Array.from({ length: Q_BYTES }, (_, i) => (i === 0 ? 1 : Math.sin(i * seed) * 0.01)));
+        const quants = vecs.map(quantizeInt8);
+        const embedSide = quants.map(q => signBitsFromInt8(q.q));   // search.ts commitFile
+        expect(embedSide[0]).not.toEqual(packSignBits(vecs[0]));
+        await seedSidecar(a, 'desktop-aaa', []);
+        await bulkAppend(a as unknown as DataAdapter, DIR, 'desktop-aaa', quants.map((tiers, i) => ({ id: notes[0].ids[i], tiers, mtime: 100 })));
+        const { deps, store } = makeDeps(a, notes);
+        await hydrateFromSidecar(deps);
+        expect(notes[0].ids.map(id => store.get(id)!.bin)).toEqual(embedSide);
+        expect(notes[0].ids.map(id => store.get(id)!.q)).toEqual(quants);
+    });
+
+    it('refuses a producer at the previous sidecar format', async () => {
+        const a = new FakeAdapter();
+        const notes = [{ path: 'a.md', mtime: 100, ids: ['a1'] }];
+        await seedSidecar(a, 'desktop-old', notes);
+        await meta(a, 'desktop-old', { format: SIDECAR_FORMAT - 1 });
+        const { deps, store } = makeDeps(a, notes);
+        const r = await hydrateFromSidecar(deps);
+        expect(r).toMatchObject({ acceptedProducers: 0, refusedProducers: 1, hydrated: 0 });
+        expect(store.size).toBe(0);
+    });
+
+    it('never hydrates a dead (s=0) vector: the note is left for a local embed', async () => {
+        const a = new FakeAdapter();
+        const notes = [{ path: 'a.md', mtime: 100, ids: ['a1'] }, { path: 'b.md', mtime: 100, ids: ['b1'] }];
+        await seedSidecar(a, 'mobile-old', [notes[0]]);
+        const dead: TierBytes = { q: new Int8Array(Q_BYTES), s: 0 };
+        await bulkAppend(a as unknown as DataAdapter, DIR, 'mobile-old', [{ id: 'b1', tiers: dead, mtime: 100 }]);
+        const { deps, store, fileRecs } = makeDeps(a, notes);
+        const r = await hydrateFromSidecar(deps);
+        expect([...store.keys()]).toEqual(['a1']);
+        expect(fileRecs.has('b.md')).toBe(false);
+        expect(r.skippedPartialNotes).toBe(1);
+    });
+
+    it('takes another device\'s good copy when the winning record is dead or missing', async () => {
+        const a = new FakeAdapter();
+        const notes = [{ path: 'a.md', mtime: 100, ids: ['a1'] }, { path: 'b.md', mtime: 100, ids: ['b1'] }];
+        await seedSidecar(a, 'desktop-good', notes);
+        await seedSidecar(a, 'mobile-bad', []);   // equal mtime: 'mobile' outranks 'desktop'
+        const dead: TierBytes = { q: new Int8Array(Q_BYTES), s: 0 };
+        await bulkAppend(a as unknown as DataAdapter, DIR, 'mobile-bad', [{ id: 'a1', tiers: dead, mtime: 100 }]);
+        await bulkAppend(a as unknown as DataAdapter, DIR, 'mobile-bad', [{ id: 'b1', tiers: tiers(9), mtime: 100 }]);
+        const jsonl = [...a.files.entries()].find(([p]) => p.includes('index.mobile-bad'))![1];
+        const b1 = jsonl.trim().split('\n').map(l => JSON.parse(l) as { id: string; seq: number }).find(r => r.id === 'b1')!;
+        a.bins.delete(shardPathFor(DIR, 'mobile-bad', b1.seq));
+        const { deps, store } = makeDeps(a, notes);
+        const r = await hydrateFromSidecar(deps);
+        expect([...store.keys()].sort()).toEqual(['a1', 'b1']);
+        expect([...store.values()].every(v => v.q.s > 0)).toBe(true);
+        expect(r.skippedPartialNotes).toBe(0);
+    });
+
+    it('rankAcceptedProducers completeOnly drops a partial producer; the default keeps it', async () => {
+        const a = new FakeAdapter();
+        await seedSidecar(a, 'mobile-old', [{ path: 'a.md', mtime: 1, ids: ['a'] }]);
+        await seedSidecar(a, 'desktop-new', [{ path: 'b.md', mtime: 1, ids: ['b'] }]);
+        await meta(a, 'mobile-old', { lastFullReindex: '2026-11-30T17:33:45Z' });
+        await meta(a, 'desktop-new', { lastFullReindex: '2026-12-01T22:10:40Z', reindexJob: JOB });
+        expect(await rankAcceptedProducers(a as unknown as DataAdapter, DIR, EXPECT, { completeOnly: true })).toEqual(['mobile-old']);
+        expect(await rankAcceptedProducers(a as unknown as DataAdapter, DIR, EXPECT)).toEqual(['desktop-new', 'mobile-old']);
     });
 });

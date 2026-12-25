@@ -89,6 +89,12 @@ describe('classifyCrash', () => {
         ])).toBe('crash-while-indexing-foreground');
     });
 
+    it('foreground death inside the engine load is its own verdict; a finished load is not', () => {
+        expect(classifyCrash([beat('model-load-start'), beat('engine-load-start'), beat('webgpu-device-created')])).toBe('crash-while-loading-foreground');
+        expect(classifyCrash([beat('engine-load-start'), beat('engine-load-done')])).toBe('crash-foreground');
+        expect(classifyCrash([beat('model-load-start')])).toBe('crash-foreground');   // still downloading
+    });
+
     it('webgpu beats alone (no indexing) → crash-foreground', () => {
         expect(classifyCrash([
             beat('session-start'),

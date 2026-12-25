@@ -1,29 +1,13 @@
-// WS3 atomic-unit parser — the structure-aware boundary layer.
+// Atomic-unit parser: scans markdown into ATOMS (paragraph, fence, table, callout). Fences, tables and
+// callouts are never cut at a blank line; only token-budget.ts splits them, and only when oversize.
 //
-// Splitting markdown at /\n\n+/ (the pre-WS3 unit boundary in both the
-// chunker's splitOversized and token-budget's splitChunk) slices fenced code
-// blocks at their internal blank lines, scatters table rows, and breaks
-// callouts at bare ">" continuation lines. This module replaces that with a
-// line-based scan into ATOMS: paragraph, fence, table, callout. Structural
-// atoms (fence/table/callout) are indivisible at any blank-line boundary —
-// they split only at the token-budget hard ceiling, with structure-aware
-// re-wrapping (fence-reopen markers, repeated table headers; token-budget.ts).
+// Join contract: atoms.map(a => a.text).join('\n\n') keeps every non-whitespace character in order. Blank
+// runs collapse to one, and a structural atom butted against prose gains a blank line.
 //
-// Join contract: atoms.map(a => a.text).join('\n\n') preserves every
-// non-whitespace character in order. Blank-line runs collapse to one and a
-// structural atom butted directly against prose gains a separating blank
-// line — the same normalization class as the old split, verified by the
-// round-trip invariant in atoms.test.ts.
-//
-// Scope decisions (of record, plan §WS3):
-//   - Lists are NOT atoms — loose lists split at blank lines exactly like
-//     the old boundary (paragraphs.md fixture is the regression anchor).
-//   - Callouts = any blockquote run (Obsidian callouts are blockquotes with
-//     a [!type] marker; both get the same atomicity). Lazy continuation
-//     (non-">" lines continuing a quote) is not honored — vault callouts are
-//     written with ">" on every line.
-//   - Setext headings are out of scope; the chunker has only ever split on
-//     ATX headings, and scanHeadings keeps that contract (now fence-aware).
+// Scope:
+//   - Lists are NOT atoms: loose lists split at blank lines.
+//   - Any blockquote run is a callout. Lazy continuation (lines without ">") is not honored.
+//   - Setext headings are not recognized; only ATX headings split.
 
 export type AtomType = 'paragraph' | 'fence' | 'table' | 'callout';
 
@@ -38,8 +22,7 @@ export interface Atom {
 // info string (which may not contain a backtick when the fence is backticks).
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const HEADING_RE = /^(#{1,6})\s+(.+)$/;
-// GFM delimiter row: cells of :?-+:? separated by pipes. Requires at least
-// one pipe and one dash to avoid matching prose like ":- maybe".
+// GFM delimiter row. Needs at least one dash; isTableStart also requires a pipe.
 const TABLE_DELIM_RE = /^ {0,3}\|?[ \t:|-]*-[ \t:|-]*\|?[ \t]*$/;
 const CALLOUT_LINE_RE = /^ {0,3}>/;
 
@@ -70,9 +53,7 @@ function isTableStart(line: string, next: string | undefined): boolean {
     return TABLE_DELIM_RE.test(next) && next.includes('|');
 }
 
-// Parse body text into atoms. Input is section content (already free of the
-// headings the chunker split on), but heading lines are tolerated as prose —
-// the carry/fold path prepends heading words to short-section content.
+// Parse section content into atoms. Heading lines are tolerated as prose.
 export function parseAtoms(text: string): Atom[] {
     const lines = text.split('\n');
     const atoms: Atom[] = [];
@@ -88,7 +69,6 @@ export function parseAtoms(text: string): Atom[] {
     while (i < lines.length) {
         const line = lines[i];
 
-        // Blank line: paragraph boundary (and a no-op between atoms).
         if (line.trim().length === 0) {
             flushPara();
             i++;
@@ -100,8 +80,7 @@ export function parseAtoms(text: string): Atom[] {
             flushPara();
             let j = i + 1;
             while (j < lines.length && !fenceCloses(lines[j], open)) j++;
-            // j is the closing line, or lines.length when unterminated —
-            // an unterminated fence runs to end of input (CommonMark).
+            // An unterminated fence runs to the end of input (CommonMark).
             const end = j < lines.length ? j + 1 : lines.length;
             atoms.push({ type: 'fence', text: lines.slice(i, end).join('\n').trim() });
             i = end;
@@ -133,11 +112,8 @@ export function parseAtoms(text: string): Atom[] {
     return atoms;
 }
 
-// Fence-aware ATX heading scan — the chunker's section splitter. Replaces
-// the raw per-line HEADING_RE loop, which treated "# comment" lines inside
-// fenced code as headings and split notes mid-fence (WS3 fixture
-// fence-hash-heading.md). Callout/table state is irrelevant here: a "#" line
-// inside a blockquote or table cell never matched HEADING_RE anyway.
+// Fence-aware ATX heading scan, the chunker's section splitter: a "# comment" line inside fenced code is
+// not a heading.
 export function scanHeadings(
     lines: string[],
 ): Array<{ lineNum: number; level: number; text: string }> {

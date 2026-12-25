@@ -114,8 +114,18 @@ describe('MultiFieldBM25 tolerant load — fromJSON survives a drifted chunk set
 
         // A query whose ONLY match was a DELETED chunk scores nothing — the dead 'a'
         // posting is skipped, not mis-placed onto some live row.
-        const bmw = loaded.getScoresWithCoverage('bmw m2', { fuzzy: FUZZY_BY_LENGTH, prefix: PREFIX_LAST_TOKEN }).scores;
+        const bmw = loaded.getScoresWithCoverage('bmw m2', { prefix: PREFIX_LAST_TOKEN }).scores;
         expect(Math.max(...bmw)).toBe(0);
+        const dead = loaded.getScoresWithCoverage('turbo inline', { fuzzy: FUZZY_BY_LENGTH, prefix: PREFIX_LAST_TOKEN }).scores;
+        expect(Math.max(...dead)).toBe(0);
+        // With fuzzy ON, 'bmw m2' is no longer a dead-posting probe: since the
+        // letter→digit split (PR #107), `bm25` in 'g'/'l' also indexes `bm`, an
+        // edit-1 neighbour of the 3-char query term `bmw`. Kept deliberately: a
+        // ≥3-char floor on letter parts removes it but also drops `fy` from FY27
+        // (the motivating case) and scored ≤ the 2-char floor on every eval set
+        // (SeekEval alnum_split_arm.py pr-l3 vs pr-l2). Pinned so a change is seen.
+        const bmwFuzzy = loaded.getScoresWithCoverage('bmw m2', { fuzzy: FUZZY_BY_LENGTH, prefix: PREFIX_LAST_TOKEN }).scores;
+        expect(bmwFuzzy[idx('g')]).toBeGreaterThan(0);
     });
 
     // The freeze regression the adversarial review caught: a delta AFTER a tolerant

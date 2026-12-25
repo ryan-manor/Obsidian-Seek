@@ -55,9 +55,14 @@
 .seek-modal.seek-mobile.modal {
     --seek-mobile-gap: 2rem;
     --seek-top: calc(env(safe-area-inset-top, 0px) + var(--seek-mobile-gap));
-    width: 100vw;
+    /* Landscape notches and the side status column some iPhones have: stay out
+       of both side insets, or the close button lands under the clock. */
+    width: calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
     max-width: 100vw;
     margin-top: var(--seek-top);
+    margin-left: env(safe-area-inset-left, 0px);
+    margin-right: env(safe-area-inset-right, 0px);
+    padding: 0;
     border: none;
     border-radius: 14px 14px 0 0;
     /* overflow:hidden (base .seek-modal.modal) clips children to the rounded top */
@@ -160,6 +165,114 @@
     transform: translateY(-50%);
 }
 
+/* Obsidian's swipe-down-to-dismiss listens on .modal-header, which the rule
+   above hides. On phones keep it as an invisible strip over the query row's top
+   padding, clear of the close button. */
+.is-phone .seek-modal.seek-mobile .modal-header {
+    display: block;
+    position: absolute;
+    inset: 0 56px auto 0;
+    height: 14px;
+    margin: 0;
+    padding: 0;
+    z-index: 2;
+}
+
+/* Touch has no Enter-to-open and no resting selection, and wants 44px rows. */
+.is-phone .seek-mobile .seek-result-kbd {
+    display: none;
+}
+.is-phone .seek-mobile .seek-result.is-selected {
+    background: none;
+}
+.is-phone .seek-mobile .seek-result:active {
+    background: var(--background-modifier-hover);
+}
+.is-phone .seek-mobile .seek-recent {
+    min-height: 44px;
+}
+.is-phone .seek-mobile .seek-recent-remove {
+    /* 40px target; negative margins keep it from stretching the row. */
+    padding: 13px;
+    margin: -10px -10px -10px 0;
+}
+
+/* ---- iPhone native shell (native-modal.ts) ----
+ *
+ * Obsidian draws the search bar natively above the keyboard and hides the web
+ * input. Its default .prompt is a full-height sheet behind that bar; make it a
+ * floating card that ends just above the bar, like the core quick switcher.
+ * 64px = the bar plus its gaps, the clearance app.css uses for .prompt-results.
+ *
+ * The long selector (0-4-1) is deliberate. Cupertino, and Baseline with its
+ * Cupertino inputs, restyle the phone .prompt at 0-3-1 as a square, full-height,
+ * shadowless sheet with visible overflow. */
+body.is-phone .modal-container .prompt.seek-native {
+    --seek-native-bottom: calc(max(var(--keyboard-height, 0px), var(--safe-area-inset-bottom, 0px)) + 64px);
+    top: auto;
+    bottom: var(--seek-native-bottom);
+    left: calc(var(--safe-area-inset-left, 0px) + 8px);
+    right: calc(var(--safe-area-inset-right, 0px) + 8px);
+    width: auto;
+    height: auto;
+    max-height: calc(100vh - var(--seek-native-bottom) - var(--safe-area-inset-top, 0px) - 16px);
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    border: 0.5px solid var(--background-modifier-border);
+    border-radius: 26px;
+    background-color: color-mix(in srgb, var(--background-primary) 78%, transparent);
+    -webkit-backdrop-filter: blur(24px) saturate(1.6);
+    backdrop-filter: blur(24px) saturate(1.6);
+    box-shadow: var(--shadow-l);
+}
+.seek-native-body {
+    display: flex;
+    flex-direction: column;
+    flex: 0 1 auto;
+    min-height: 0;
+}
+/* Nothing to show (no recents, no query): leave just the native bar. */
+.is-phone .prompt.seek-native:not(:has(.seek-results > *, .seek-chips > *, .seek-filters > *, .seek-banner-slot > *)) {
+    visibility: hidden;
+}
+.seek-native .seek-results {
+    padding: 8px;
+    overscroll-behavior: contain;
+}
+.seek-native .seek-results:empty {
+    padding: 0;
+}
+.seek-native .seek-result,
+.seek-native .seek-recent {
+    border-radius: 18px;
+}
+
+/* Filter suggestions: one scrolling row at the card's bottom edge, by the thumb. */
+.seek-chips {
+    order: 1;
+    flex: 0 0 auto;
+    display: flex;
+    gap: 8px;
+    padding: 8px 12px 12px;
+    overflow-x: auto;
+    scrollbar-width: none;
+}
+.seek-chips:empty {
+    display: none;
+}
+.seek-chip {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    min-height: 36px;
+    padding: 0 14px;
+    border-radius: 18px;
+    font-size: 15px;
+    color: var(--text-normal);
+    background: var(--background-modifier-hover);
+}
+
 /* ---- Component 1: the token/pill query field ---- */
 
 .seek-q {
@@ -223,6 +336,41 @@
     /* The whole row is a click target for the editable (see the field
        mousedown handler in query-field.ts) — show the text cursor over it. */
     cursor: text;
+}
+
+/* Committed filters: their own row under the query input (desktop) or at the
+   top of the card (iPhone), never inline in the field. */
+.seek-filters {
+    flex: 0 0 auto;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--background-modifier-border);
+}
+.seek-filters:empty {
+    display: none;
+}
+.seek-filters .seek-pill {
+    cursor: pointer;
+}
+
+/* iPhone: the card's top edge, sized for touch, with a full-height × target. */
+.seek-native .seek-filters {
+    order: -1;
+    padding: 12px 12px 4px;
+    border-bottom: none;
+}
+.seek-native .seek-filters .seek-pill {
+    min-height: 32px;
+    padding: 0 2px 0 12px;
+    border-radius: 16px;
+    font-size: 15px;
+}
+.seek-modal.seek-native .seek-filters .seek-pill .seek-pill-x {
+    width: 30px;
+    height: 30px;
+    border-radius: 15px;
 }
 
 /* Committed operator pill: accent-tinted, theme-safe. */
@@ -657,11 +805,20 @@
     text-overflow: ellipsis;
 }
 
-.seek-result-snippet :is(div, p, ul, ol, blockquote, h1, h2, h3, h4, h5, h6, .math) {
+/* `li` matters: a list item left as display:list-item breaks onto a second line,
+   which max-height above clips, so a snippet that opens with a bullet looks blank. */
+.seek-result-snippet :is(div, p, ul, ol, li, blockquote, h1, h2, h3, h4, h5, h6, .math) {
     display: inline;
     margin: 0;
+    padding: 0;
+    text-indent: 0;
     font-size: inherit;
     font-weight: inherit;
+}
+
+/* A task checkbox hangs into the list indent the rule above removes; keep it in the row. */
+.seek-result-snippet ul > li.task-list-item .task-list-item-checkbox {
+    margin-inline-start: 0;
 }
 
 /* Query-term marks painted onto the rendered snippet (decorateSnippetMarks,
@@ -1146,7 +1303,7 @@
 .seek-settings .seek-pipe-kw {
     font-size: 11.5px;
 }
-/* Keyword box elevates ONLY in Keyword-focused mode (Concept mode was cut). */
+/* Keyword box elevates only on the Keyword weighted strategy. */
 .seek-settings .seek-pipe-kw.is-elevated {
     font-weight: 700;
     transform: scale(1.05);

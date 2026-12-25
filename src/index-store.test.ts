@@ -1,4 +1,4 @@
-// getEmbeddingsByIds is the stage-2 vector fetch. It was rewritten from a
+// getQuantByIds is the stage-2 vector fetch. It was rewritten from a
 // per-id .get() loop to a single sorted cursor that JUMPS to each wanted key
 // via continue(key) — the cheap shape on mobile WKWebView IDB, which is now the
 // always-path there (the B2 resident-block gate disables the RAM tier on
@@ -10,7 +10,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { IndexStore, classifyFileDelta, planRestoreOps, findOrphanChunkIds, isStoreClosedError, STORE_NOT_OPENED, indexDbPrefix, type StoreSnapshot } from './index-store';
-import { quantizeInt8, dequantizeInt8, type QuantVec } from './quant';
+import { quantizeInt8, type QuantVec } from './quant';
 
 // The closed-store discriminator behind the reindex storm bound: the indexer rethrows
 // (aborting the whole pass) ONLY for this error, and skips just the one file otherwise.
@@ -57,7 +57,7 @@ describe('findOrphanChunkIds (referential-integrity sweep)', () => {
     });
 });
 
-// ── Minimal IDB cursor, faithful to the bits getEmbeddingsByIds touches ──────
+// ── Minimal IDB cursor, faithful to the bits the by-id reads touch ──────
 // openCursor(IDBKeyRange.lowerBound(k)) positions at the first key >= k and
 // fires onsuccess; cursor.continue(key) re-fires onsuccess at the first key >=
 // key (or null at the end). Keys walked ascending. queueMicrotask defers each
@@ -92,7 +92,13 @@ function makeEmbeddingsDb(records: Map<string, QuantVec>): IDBDatabase {
         queueMicrotask(fire);
         return req;
     }
-    const store = { openCursor };
+    // get(): one request per key, answered in issue order.
+    const get = (key: string): { onsuccess: OnSuccess; onerror: (() => void) | null; result: QuantVec | undefined } => {
+        const req = { onsuccess: null as OnSuccess, onerror: null, result: undefined as QuantVec | undefined };
+        queueMicrotask(() => { req.result = records.get(key); req.onsuccess?.(); });
+        return req;
+    };
+    const store = { openCursor, get };
     const tx = { objectStore: () => store };
     return { transaction: () => tx } as unknown as IDBDatabase;
 }
@@ -117,51 +123,42 @@ function buildStore(ids: string[]): Map<string, QuantVec> {
     return m;
 }
 
-// The old per-get semantics: dequant for present ids, null for absent, in input order.
-function reference(records: Map<string, QuantVec>, ids: string[]): Array<Float32Array | null> {
-    return ids.map(id => {
-        const qv = records.get(id);
-        return qv ? dequantizeInt8(qv.q, qv.s) : null;
-    });
+function reference(records: Map<string, QuantVec>, ids: string[]): Array<QuantVec | null> {
+    return ids.map(id => records.get(id) ?? null);
 }
 
-function expectEqual(a: Array<Float32Array | null>, b: Array<Float32Array | null>): void {
-    expect(a.length).toBe(b.length);
-    for (let i = 0; i < a.length; i++) {
-        const ai = a[i], bi = b[i];
-        if (ai === null || bi === null) { expect(ai).toBe(bi); continue; }
-        expect(Array.from(ai)).toEqual(Array.from(bi));
-    }
+function expectEqual(a: Array<QuantVec | null>, b: Array<QuantVec | null>): void {
+    expect(a).toEqual(b);
 }
 
 beforeEach(() => {
     vi.stubGlobal('IDBKeyRange', { lowerBound: (lower: string) => ({ lower }) });
 });
 
-describe('getEmbeddingsByIds — cursor-jump parity with per-get semantics', () => {
+describe('getQuantByIds — aligned to the input, missing = null', () => {
     // content-hash-like hex keys, deliberately NOT in insertion order
     const storeIds = ['00ff', '1a2b', '3c4d', '7e8f', 'a1b2', 'c3d4', 'deca', 'ffff'];
 
     it('empty input → []', async () => {
-        expect(await attach(buildStore(storeIds)).getEmbeddingsByIds([])).toEqual([]);
+        expect(await attach(buildStore(storeIds)).getQuantByIds([])).toEqual([]);
     });
 
     it('in-order subset', async () => {
         const recs = buildStore(storeIds);
         const ids = ['1a2b', '3c4d', 'a1b2'];
-        expectEqual(await attach(recs).getEmbeddingsByIds(ids), reference(recs, ids));
+        expectEqual(await attach(recs).getQuantByIds(ids), reference(recs, ids));
     });
 
     it('shuffled input order is preserved on output', async () => {
         const recs = buildStore(storeIds);
         const ids = ['ffff', '00ff', 'c3d4', '1a2b'];
-        expectEqual(await attach(recs).getEmbeddingsByIds(ids), reference(recs, ids));
+        expectEqual(await attach(recs).getQuantByIds(ids), reference(recs, ids));
     });
 
     it('gaps + absent ids (below, between, above the keyspace) → null in the right slots', async () => {
         const recs = buildStore(storeIds);
         const ids = ['00ff', 'zzzz', '7e8f', '0000', 'ffff', '5555']; // zzzz>all, 0000<all, 5555 between
-        const got = await attach(recs).getEmbeddingsByIds(ids);
+        const got = await attach(recs).getQuantByIds(ids);
         expectEqual(got, reference(recs, ids));
         expect(got[1]).toBeNull();
         expect(got[3]).toBeNull();
@@ -171,27 +168,27 @@ describe('getEmbeddingsByIds — cursor-jump parity with per-get semantics', () 
     it('duplicate ids resolve identically', async () => {
         const recs = buildStore(storeIds);
         const ids = ['a1b2', 'a1b2', '00ff', 'a1b2'];
-        const got = await attach(recs).getEmbeddingsByIds(ids);
+        const got = await attach(recs).getQuantByIds(ids);
         expectEqual(got, reference(recs, ids));
-        expect(Array.from(got[0]!)).toEqual(Array.from(got[1]!));
+        expect(got[0]).toEqual(got[1]);
     });
 
     it('all ids absent → all null', async () => {
-        const got = await attach(buildStore(storeIds)).getEmbeddingsByIds(['xxxx', 'yyyy']);
+        const got = await attach(buildStore(storeIds)).getQuantByIds(['xxxx', 'yyyy']);
         expect(got).toEqual([null, null]);
     });
 
     it('full set, store order and reverse order', async () => {
         const recs = buildStore(storeIds);
-        expectEqual(await attach(recs).getEmbeddingsByIds(storeIds), reference(recs, storeIds));
+        expectEqual(await attach(recs).getQuantByIds(storeIds), reference(recs, storeIds));
         const rev = [...storeIds].reverse();
-        expectEqual(await attach(recs).getEmbeddingsByIds(rev), reference(recs, rev));
+        expectEqual(await attach(recs).getQuantByIds(rev), reference(recs, rev));
     });
 
     it('single present and single absent id', async () => {
         const recs = buildStore(storeIds);
-        expectEqual(await attach(recs).getEmbeddingsByIds(['deca']), reference(recs, ['deca']));
-        expect(await attach(recs).getEmbeddingsByIds(['nope'])).toEqual([null]);
+        expectEqual(await attach(recs).getQuantByIds(['deca']), reference(recs, ['deca']));
+        expect(await attach(recs).getQuantByIds(['nope'])).toEqual([null]);
     });
 });
 

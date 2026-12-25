@@ -1,33 +1,19 @@
-// Display-chunk selection: which chunk of a result note the modal SHOWS
-// (snippet, breadcrumb, click-to-scroll target), decoupled from the chunk that
-// RANKED the note. Display-only — runs after dedupByPath on the final list and
-// never touches score, order, or ranking_signals.
+// Which chunk of a result note the modal SHOWS (snippet, breadcrumb, scroll target), decoupled from
+// the chunk that RANKED it. Display-only: runs after dedupByPath and never touches score, order or
+// ranking_signals.
 //
-// Why: dedupByPath keeps each note's best-FUSED chunk, and fusion is 85% dense.
-// For a multi-term query the best-fused chunk is often a lateral match — a
-// "Related Pages" link list, a phase table — while a sibling chunk the same
-// search already retrieved carries more of the query ("infinity search prd" →
-// the PRD's link list, not its Motivation section). The note's rank is right;
-// its face is wrong.
+// The best-FUSED chunk is mostly a dense pick, and for a multi-term query it is often a lateral
+// match (a "Related Pages" list) while a sibling carries more of the query.
 //
-// Rule (prototyped against the live index 2026-10-12, 6/94 results switched,
-// all improvements, no lateral flips):
-//   - candidates = the note's chunks among the top DISPLAY_POOL_DEPTH fused
-//     chunks (already scored — no extra retrieval);
-//   - coverage = distinct query terms hit in the chunk's OWN heading + body
-//     (the breadcrumb ancestors and note title are shared by every sibling, so
-//     they can't discriminate; the own heading must count or a "Guided
-//     Creations" section loses to a passing "no guided creations?" line);
-//   - switch ONLY to a chunk with STRICTLY more distinct terms; ties keep the
-//     ranking chunk, and among strictly-better chunks the higher fused score
-//     wins. Distinct-count, not IDF-weighted: the weighted variant traded one
-//     weak match for another (13 switches, several sideways).
-// Term matching reuses the snippet's PassageTerm regexes so "hit" means exactly
-// what the snippet window will mark.
+//   - Candidates are the note's chunks among the top DISPLAY_POOL_DEPTH fused chunks.
+//   - Coverage counts distinct query terms in the chunk's OWN heading and body. Ancestor headings
+//     and the note title are shared by siblings, so they can't discriminate.
+//   - Switch ONLY to STRICTLY more terms; ties keep the ranking chunk, and among better chunks the
+//     higher fused score wins. Not IDF-weighted, which swaps one weak match for another.
+// Terms are the snippet's PassageTerm regexes, so a "hit" is what the snippet will mark.
 
 import type { PassageTerm } from './passage';
 
-// Matches the prototype's candidate depth (verboseTrace's fusedTop50).
 export const DISPLAY_POOL_DEPTH = 50;
 
 export interface DisplayCandidate {
@@ -47,14 +33,12 @@ export function distinctTermHits(text: string, terms: PassageTerm[]): number {
     return hits;
 }
 
-// The chunk's own heading text: the last heading_path segment ('' for the
-// pre-first-heading chunk). Split parts share their section's heading_path.
+// '' for the chunk before the first heading.
 export function ownHeading(c: { heading_path: string[] }): string {
     return c.heading_path.length > 0 ? c.heading_path[c.heading_path.length - 1] : '';
 }
 
-// `plain` projects markdown to reader text (snippetPlainText) so a term living
-// only inside a URL or link target can't win the switch.
+// `plain` projects markdown to reader text, so a term found only in a URL or link target can't win.
 export function pickDisplayChunk<C extends DisplayCandidate>(
     rank: C,
     siblings: C[],

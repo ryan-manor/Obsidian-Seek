@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { selectTopNIndices } from './select';
+import { selectTopNIndices, topNOfScores } from './select';
 import { topNIndices } from './binary';
 
 // Deterministic LCG (matches binary.test.ts) — reproducible, no Math.random.
@@ -142,5 +142,28 @@ describe('topNIndices (binary.ts) — drop-in identical to the old full sort', (
         const keys = Array.from(arr);
         expect(topNIndices(arr, 3, null)).toEqual(referenceTopN(keys, 3));
         expect(topNIndices(arr, 3, undefined)).toEqual(referenceTopN(keys, 3));
+    });
+});
+
+describe('topNOfScores — same members and order as selectTopNIndices', () => {
+    it('ties, masks, NaN and infinities, with and without a lower limit', () => {
+        const rnd = lcg(31337);
+        for (let trial = 0; trial < 300; trial++) {
+            const len = Math.floor(rnd() * 400);
+            const spread = 1 + Math.floor(rnd() * 200);
+            const special = trial % 3 === 0;
+            const scores = Float64Array.from({ length: len }, () => {
+                const x = rnd();
+                if (special && x < 0.02) return x < 0.01 ? Infinity : -Infinity;
+                return Math.floor(rnd() * spread) - spread / 2;
+            });
+            const dated = scores.map(v => rnd() < 0.3 ? NaN : v);
+            const mask = trial % 2 ? Array.from({ length: len }, () => rnd() < 0.5) : null;
+            for (const n of [0, 1, 7, 50, 200, len, len + 5]) {
+                expect(topNOfScores(scores, n, mask)).toEqual(selectTopNIndices(len, n, i => scores[i], mask ? i => mask[i] : null));
+                expect(topNOfScores(dated, n, mask, 0))
+                    .toEqual(selectTopNIndices(len, n, i => dated[i], i => (!mask || mask[i]) && dated[i] > 0));
+            }
+        }
     });
 });

@@ -1,32 +1,10 @@
-// Synthetic search documents for Obsidian `.base` files (Bases).
+// Search documents for Obsidian `.base` files. A .base is a YAML view definition with no note content, so
+// it is modeled as a document whose VIEWS are its sections: one BaseView per named view plus a base-level
+// entry, which MarkdownChunker.chunkBase turns into chunks. A query can then route to the right view.
 //
-// A .base is a YAML *view definition* — a saved query plus presentation — and
-// stores ZERO note content. We model a base as a DOCUMENT whose VIEWS are its
-// sections (see [[Seek - Base-as-Document Model (Plan)]]): `extractBaseDocs`
-// returns one BaseView per non-generic view PLUS a base-level entry, and the
-// chunker (`chunkBase`) turns each into a Chunk that reuses the whole note
-// pipeline. A semantic query then routes to the right VIEW ("fashion clips" →
-// the Clothing view of the Clippings base), which a single mashed-together doc
-// could never discriminate.
-//
-// The only indexable signal in a .base is:
-//   - each view's NAME (becomes the chunk title + heading_path, so it earns the
-//     3.0x BM25 headings field and enters the dense channel)
-//   - the string LITERALS inside filter expressions ("writing", "Example Wiki",
-//     "Clothing"), which name the domain a view selects
-//
-// Deliberately NOT indexed (chosen scope: "view name + filter literals"):
-//   - filter operators / property paths (pageType ==, file.tags.contains) — grammar
-//   - formula / summary bodies — pure code; we simply never read config.formulas
-//     or config.summaries, so they are structurally excluded (no skip-list needed)
-//   - layout config (columnSize / sort / markerIcon) — presentation; the typed
-//     walk only descends `filters` trees, so it never sees these
-//
-// We parse with Obsidian's `parseYaml` (runtime-provided, zero bundle cost — the
-// bundle-size argument for hand-scanning the chunker's frontmatter does not apply
-// here, and per-view structure is awkward with a flat scan and trivial with the
-// parsed tree). The expression-literal cleaner (VALUE_RE) still rejects leaked
-// code: a quoted formula literal like "Quick (<30m)" carries ()<> and is dropped.
+// Indexed: view names, and the string LITERALS in filter expressions ("writing", "Clothing"), which name
+// the domain a view selects. Not indexed: filter operators and property paths, formulas, summaries and
+// layout config.
 
 import { parseYaml } from 'obsidian';
 import type { BasesConfigFile } from 'obsidian';
@@ -39,21 +17,16 @@ const GENERIC_VIEW_NAMES = new Set(['table', 'view', 'list', 'untitled', 'cards'
 
 const QUOTED_RE = /"([^"]+)"/g;
 
-// A value literal worth indexing: letters/numbers/space and the handful of
-// punctuation that shows up in real domain values (& / - '), nothing else.
-// Expression literals ("!coordinates.isEmpty()", "Quick (<30m)", "YYYY-[W]WW")
-// carry ()=<>.[] and are rejected; bare numbers are dropped as non-descriptive.
+// A value literal worth indexing: letters, numbers, spaces and & / - ' only. Rejects quoted code such as
+// "Quick (<30m)" or "YYYY-[W]WW".
 const VALUE_RE = /^[\p{L}\p{N} '&/-]{2,}$/u;
 
 function basename(path: string): string {
     return path.split('/').pop()!.replace(/\.base$/, '');
 }
 
-// Walk a filter tree (a recursive and/or/not of expression strings) and collect
-// the quoted, domain-shaped literals from its leaves into `out`. parseYaml has
-// already stripped any OUTER YAML quoting, so a fully-quoted expression scalar
-// ("!coordinates.isEmpty()") yields no inner `"..."` and is skipped — while a
-// plain scalar (category == "product") still exposes its inner literal.
+// Collect the quoted, domain-shaped literals from a filter tree (nested and/or/not of expression strings)
+// into `out`. parseYaml has already stripped any OUTER quoting.
 function collectFilterLiterals(filter: unknown, out: Set<string>): void {
     if (!filter) return;
     if (typeof filter === 'string') {
@@ -65,11 +38,8 @@ function collectFilterLiterals(filter: unknown, out: Set<string>): void {
         }
         return;
     }
-    // `filter` is `any` from parseYaml; a hand-edited / corrupt .base can put a
-    // non-string, non-object leaf (a bare number) or a non-array and/or/not branch
-    // here. Guard so a malformed tree degrades to "no literals" instead of throwing
-    // (`'and' in 5` and `for…of 5` both throw) — which would drop the whole file
-    // and break the documented graceful-degradation contract.
+    // A hand-edited or corrupt .base can hold a bare number or a non-array branch here. Degrade to "no
+    // literals": throwing (`'and' in 5`, `for...of 5`) would drop the whole file.
     if (typeof filter !== 'object') return;
     const f = filter as Record<string, unknown>;
     const branch =
@@ -79,12 +49,9 @@ function collectFilterLiterals(filter: unknown, out: Set<string>): void {
     for (const sub of branch) collectFilterLiterals(sub, out);
 }
 
-// Extract the per-view search documents from a .base file's raw YAML. Returns a
-// base-level entry (viewName null) followed by one entry per non-generic view.
-// `content` is the deduped base name + inherited top-level literals + the view's
-// own literals + the view name; it is never empty (the base name is always
-// present), so the chunker never needs the lexical-only fallback. A malformed or
-// empty .base degrades to a single base-level entry indexed by name.
+// The per-view documents of a .base file: a base-level entry (viewName null), then one entry per named,
+// non-generic view. Content always includes the base name, so it is never empty. A malformed or empty
+// .base degrades to the base-level entry alone.
 export function extractBaseDocs(raw: string, path: string): BaseView[] {
     const base = basename(path);
 
@@ -96,14 +63,12 @@ export function extractBaseDocs(raw: string, path: string): BaseView[] {
         config = {};
     }
 
-    // Top-level filter literals — inherited by every view AND the base-level entry.
+    // Inherited by every view and the base-level entry.
     const topLiterals = new Set<string>();
     collectFilterLiterals(config.filters, topLiterals);
 
-    // Generic / unnamed views carry no routing signal, but their filter literals
-    // still describe the base's domain — fold them into the BASE-LEVEL entry only
-    // (folding into named views would over-broaden their content). This preserves
-    // the old single-doc model's "capture every filter literal somewhere".
+    // Generic or unnamed views carry no routing signal, but their literals still describe the base's domain.
+    // They go to the BASE-LEVEL entry only; in named views they would over-broaden the content.
     const genericLiterals = new Set<string>();
     const named: Array<{ name: string; literals: Set<string> }> = [];
 
@@ -122,9 +87,7 @@ export function extractBaseDocs(raw: string, path: string): BaseView[] {
     const dedupJoin = (parts: string[]): string => [...new Set(parts.filter(Boolean))].join(' ');
 
     const docs: BaseView[] = [];
-    // Base-level entry: opens the default view, wins bare-name queries via title-boost.
     docs.push({ viewName: null, content: dedupJoin([base, ...topLiterals, ...genericLiterals]) });
-    // One entry per named view: base + inherited top-level literals + own literals + name.
     for (const v of named) {
         docs.push({ viewName: v.name, content: dedupJoin([base, ...topLiterals, ...v.literals, v.name]) });
     }

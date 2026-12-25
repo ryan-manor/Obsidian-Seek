@@ -7,7 +7,9 @@
 // top (and, via seek:insert-link, whether a link targets [[Note]] or [[Note#Section]]).
 
 import { describe, it, expect } from 'vitest';
-import { titleNavCoverage, TITLE_NAV_COVERAGE_MIN } from './search-modal';
+import { TITLE_NAV_COVERAGE_MIN, isTitleNav, resultOpenDecision } from './search-modal';
+import { resolveInsertLinkSubpath } from './insert-link';
+import { titleNavCoverage } from './fusion';
 import type { ScoredChunk } from './types';
 
 // Only ranking_signals.title_boost is read; the rest is scaffolding.
@@ -80,5 +82,30 @@ describe('TITLE_NAV_COVERAGE_MIN gate', () => {
     it('leaves a single token in a 5+ word title as a passage jump (known fragility)', () => {
         // Title-length ratio, so 1/5 = 0.2 stays below the bar — passage intent.
         expect(fires(1 / 5)).toBe(false);
+    });
+});
+
+// An inserted link drops its heading on title-nav only. The open rules that keep
+// a click at the top of the note must not strip it.
+describe('inserted link target vs open position', () => {
+    const row = (titleBoost: number, startLine: number) => ({
+        ...chunk(titleBoost),
+        heading_path: ['Principles'],
+        start_line: startLine,
+        open_signals: { headingCov: 1 / 3, margin: 0.03 },
+    }) as ScoredChunk;
+    const subpath = (r: ScoredChunk) =>
+        resolveInsertLinkSubpath(r.heading_path, isTitleNav(r, 0.15), 'Creative Ideation');
+
+    it('keeps the heading when the click opens at the top (not-distinct, above-fold)', () => {
+        for (const [line, reason] of [[33, 'not-distinct'], [5, 'above-fold']] as const) {
+            const r = row(0, line);
+            expect(resultOpenDecision(r, 0.15)).toEqual({ openAt: 'top', reason });
+            expect(subpath(r)).toBe('#Principles');
+        }
+    });
+
+    it('drops the heading on a title-nav result', () => {
+        expect(subpath(row(0.15, 33))).toBe('');
     });
 });

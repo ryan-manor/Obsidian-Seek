@@ -1,19 +1,7 @@
-// Periodicity detection over recorded main-thread stalls.
-//
-// Issue #5 was diagnosed by hand: 55 long tasks logged as 'idle' (no Seek phase
-// overlapping them) looked like undifferentiated noise in the report, and only
-// became legible after dumping startTimeMs and differencing it by hand — at
-// which point they resolved into one event repeating on a 3,600,000 ms period
-// with ±2 ms of jitter, for twelve hours straight. That is not a workload; a
-// clock that stable is a `setInterval`, which immediately rules OUT everything
-// event-driven and turns "Seek makes Obsidian lag" into "something in this
-// window runs an hourly job".
-//
-// Nobody should have to do that by hand twice, so the report does it. The
-// startTime axis is the one to difference: it comes from performance.now(),
-// which is monotonic and immune to wall-clock adjustment, unlike `timestamp`
-// (which is also written at observer DELIVERY time — after the task ends — so
-// differencing it smears by each task's duration).
+// Finds main-thread stalls that repeat on a fixed period. A steady period means an interval timer,
+// which rules out everything event-driven.
+// Use startTimeMs, not `timestamp`: it is monotonic, while `timestamp` is written when the observer
+// delivers, after the task has ended.
 
 export interface PeriodicStall {
     /** The repeating interval, in ms. */
@@ -28,22 +16,17 @@ export interface PeriodicStall {
 
 interface StallLike { startTimeMs: number; durationMs: number }
 
-// A run of at least this many stalls before we'll call it periodic. Three
-// intervals (four stalls) is the point where coincidence stops being a
-// plausible explanation for equal spacing.
+// Minimum stalls in a run. Three equal gaps are unlikely to be chance.
 const MIN_RUN = 4;
 
-// How far a gap may drift from the run's period and still count. Generous in
-// relative terms because a busy main thread delays a timer callback; the
-// reported jitter is what tells the reader how clock-like it really was.
+// Allowed drift of a gap. Generous because a busy main thread delays timers; the reported jitter
+// shows how clock-like the run was.
 function toleranceFor(periodMs: number): number {
     return Math.max(250, periodMs * 0.02);
 }
 
-// Find the longest run of near-equally-spaced stalls. Restricted to the
-// SUBSTANTIAL stalls in the set (≥ half the worst one, floored at 1 s): a
-// periodic heavyweight is what we're hunting, and the sub-second tail is
-// ordinary UI work that would otherwise break up the run.
+// Longest run of near-equally spaced stalls, among the heavy ones only (at least half the worst, and
+// 1 s): ordinary short UI work would break up the run.
 export function detectPeriodicStalls(tasks: StallLike[]): PeriodicStall | null {
     if (tasks.length < MIN_RUN) return null;
     const worst = Math.max(...tasks.map(t => t.durationMs));
@@ -53,9 +36,8 @@ export function detectPeriodicStalls(tasks: StallLike[]): PeriodicStall | null {
 
     const gaps = heavy.slice(1).map((t, i) => t.startTimeMs - heavy[i].startTimeMs);
 
-    // Longest window of gaps that all sit within tolerance of the window's mean.
-    // Grown greedily from each start: the runs we care about are contiguous by
-    // construction (a timer fires until it's cleared).
+    // Longest window of gaps within tolerance of its mean. Runs are contiguous, since a timer fires
+    // until it is cleared.
     let best: { start: number; len: number; period: number; jitter: number } | null = null;
     for (let i = 0; i < gaps.length; i++) {
         let sum = 0;
@@ -82,9 +64,7 @@ export function detectPeriodicStalls(tasks: StallLike[]): PeriodicStall | null {
     };
 }
 
-// One-line human rendering. Deliberately states the INFERENCE, not just the
-// numbers — "an interval timer" is the actionable half, and a reader who
-// isn't steeped in this codebase won't draw it from a period in milliseconds.
+// States the inference, not just the numbers: "an interval timer" is the useful part.
 export function describePeriodicStalls(p: PeriodicStall): string {
     const period = p.periodMs >= 60_000
         ? `${(p.periodMs / 60_000).toFixed(1)} min`

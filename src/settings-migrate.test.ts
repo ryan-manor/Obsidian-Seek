@@ -22,9 +22,9 @@ describe('migrateSettings — rev 5 defaults ratification', () => {
         expect(raw.synonymExpansion).toBe(true);
         expect(raw.headingsField).toBe(true);
         expect(raw.sidecarEnabled).toBe(true);
-        expect(raw.navTitleBoost).toBe(0.25); // 0.8 (old default) → 0.5 (rev 5) → 0.25 (rev 12 Default)
+        expect(raw.navTitleBoost).toBe(0.15); // 0.8 (old default) → 0.5 (rev 5) → 0.25 (rev 12) → 0.15 (rev 15) → 0.15 (rev 15 Default)
         expect(raw.recencyEpsilon).toBe(0);  // 0.02 (old tiebreaker) → 0 (ships Off)
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('preserves a hand-tuned navTitleBoost / recencyEpsilon (only the exact old default is moved)', () => {
@@ -33,15 +33,15 @@ describe('migrateSettings — rev 5 defaults ratification', () => {
         expect(raw.navTitleBoost).toBe(0.7);
         expect(raw.recencyEpsilon).toBe(0.05);
         expect(raw.sidecarEnabled).toBe(true); // the unconditional boolean flips still apply
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('does not re-touch the rev-5 fields of an install already at rev 5 (advances to the latest rev)', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 5, navTitleBoost: 0.8, sidecarEnabled: false };
         migrateSettings(raw);
-        expect(raw.navTitleBoost).toBe(0.5);    // not hit by rev 5; rev 12 maps the old High 0.8 → new High 0.5
+        expect(raw.navTitleBoost).toBe(0.25);    // not hit by rev 5; rev 12 maps the old High 0.8 → 0.5, rev 15 → new High 0.25
         expect(raw.sidecarEnabled).toBe(false); // not forced — already past rev 5
-        expect(raw.settingsRev).toBe(13);        // later clauses (rev-6 rename, rev-7 props) still advance the rev
+        expect(raw.settingsRev).toBe(15);        // later clauses (rev-6 rename, rev-7 props) still advance the rev
     });
 
     it('gives a fresh/empty data.json (treated as rev 1) the rev-5 baseline', () => {
@@ -50,18 +50,18 @@ describe('migrateSettings — rev 5 defaults ratification', () => {
         expect(raw.synonymExpansion).toBe(true);
         expect(raw.headingsField).toBe(true);
         expect(raw.sidecarEnabled).toBe(true);
-        expect(raw.navTitleBoost).toBe(0.25); // undefined → 0.5 (rev 5) → 0.25 (rev 12)
+        expect(raw.navTitleBoost).toBe(0.15); // undefined → 0.5 (rev 5) → 0.25 (rev 12) → 0.15 (rev 15)
         expect(raw.recencyEpsilon).toBe(0);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('still applies the rev-2 denseWeight surgery for a pre-bound install (plus the rev-5 flips)', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 1, denseWeight: 0.92, navTitleBoost: 0.8 };
         migrateSettings(raw);
         expect(raw.denseWeight).toBeUndefined(); // empirical-max value dropped → rev-2 default takes over
-        expect(raw.navTitleBoost).toBe(0.25);    // rev-5 flips also apply (rev 1 < 5), then rev 12
+        expect(raw.navTitleBoost).toBe(0.15);    // rev-5 flips also apply (rev 1 < 5), then rev 12
         expect(raw.synonymExpansion).toBe(true);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('mutates and returns the same object (onload relies on the mutation)', () => {
@@ -79,14 +79,14 @@ describe('migrateSettings — rev 6 debugMode→showScores rename', () => {
         migrateSettings(raw);
         expect(raw.showScores).toBe(false);
         expect((raw as { debugMode?: boolean }).debugMode).toBeUndefined(); // orphan key dropped
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('carries debugMode:true into showScores:true', () => {
         const raw = { settingsRev: 5, debugMode: true } as Partial<SeekSettings>;
         migrateSettings(raw);
         expect(raw.showScores).toBe(true);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('does not clobber an already-persisted showScores with the legacy key', () => {
@@ -100,7 +100,7 @@ describe('migrateSettings — rev 6 debugMode→showScores rename', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 5 };
         migrateSettings(raw);
         expect(raw.showScores).toBeUndefined(); // falls through to DEFAULT_SETTINGS.showScores in onload
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 });
 
@@ -111,46 +111,46 @@ describe('migrateSettings — rev 7 searchableProperties default ON', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 6, searchableProperties: false };
         migrateSettings(raw);
         expect(raw.searchableProperties).toBe(true);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('turns it ON for an install that never persisted the key', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 6 };
         migrateSettings(raw);
         expect(raw.searchableProperties).toBe(true);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('does not re-flip an install already at rev 7 (a deliberate later OFF survives)', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 7, searchableProperties: false };
         migrateSettings(raw);
         expect(raw.searchableProperties).toBe(false); // past rev 7 — the user's choice is preserved
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 });
 
 describe('migrateSettings — rev 8 denseWeight 0.80→0.85 re-eval', () => {
-    it('moves a persisted denseWeight 0.80 (the old default) to 0.85 for a pre-rev-8 install', () => {
+    it('moves a persisted denseWeight 0.80 (the old default) to the current default for a pre-rev-8 install', () => {
         // The silent no-op the migration prevents: every existing install persisted the
         // rev-2 default 0.80, which would win over the new DEFAULT_SETTINGS 0.85.
         const raw: Partial<SeekSettings> = { settingsRev: 7, denseWeight: 0.80 };
         migrateSettings(raw);
-        expect(raw.denseWeight).toBe(0.85);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.denseWeight).toBe(0.9);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('preserves a hand-tuned denseWeight (only the exact old default 0.80 is moved)', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 7, denseWeight: 0.90 };
         migrateSettings(raw);
         expect(raw.denseWeight).toBe(0.90);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
-    it('leaves an unpersisted denseWeight undefined (→ new DEFAULT_SETTINGS 0.85 in onload)', () => {
+    it('leaves an unpersisted denseWeight undefined (→ new DEFAULT_SETTINGS 0.9 in onload)', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 7 };
         migrateSettings(raw);
         expect(raw.denseWeight).toBeUndefined();
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('rev 13 repairs a 0.80 written by the old Balanced dropdown (rev 8-12)', () => {
@@ -158,8 +158,8 @@ describe('migrateSettings — rev 8 denseWeight 0.80→0.85 re-eval', () => {
         // that bug, not a deliberate choice.
         const raw: Partial<SeekSettings> = { settingsRev: 12, denseWeight: 0.80 };
         migrateSettings(raw);
-        expect(raw.denseWeight).toBe(0.85);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.denseWeight).toBe(0.9);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('rev 13 keeps hand-tuned dense weights, and repairs a 0.80 synced in under a rev-13 stamp', () => {
@@ -169,18 +169,26 @@ describe('migrateSettings — rev 8 denseWeight 0.80→0.85 re-eval', () => {
         // An older build on another device picks Balanced (writes 0.8) and syncs back.
         const later: Partial<SeekSettings> = { settingsRev: 13, denseWeight: 0.80 };
         migrateSettings(later);
-        expect(later.denseWeight).toBe(0.85);
+        expect(later.denseWeight).toBe(0.9);
         migrateSettings(later);
-        expect(later.denseWeight).toBe(0.85);
+        expect(later.denseWeight).toBe(0.9);
+    });
+
+    it('rev 14 keeps a 0.80 picked on the slider across reloads', () => {
+        const raw: Partial<SeekSettings> = { settingsRev: 14, denseWeight: 0.80 };
+        migrateSettings(raw);
+        migrateSettings(raw);
+        expect(raw.denseWeight).toBe(0.80);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('never DOWNGRADES the rev stamp of a data.json written by a newer Seek', () => {
-        // Cross-device sync hazard: a data.json stamped by a NEWER Seek (rev 14+)
+        // Cross-device sync hazard: a data.json stamped by a NEWER Seek (rev 16+)
         // loaded by this build must keep its stamp, or the newer device re-runs its
         // migrations on next load (conditional default moves misfire on second application).
-        const raw: Partial<SeekSettings> = { settingsRev: 14, denseWeight: 0.80, recencyHalfLifeDays: 270, navTitleBoost: 0.5 };
+        const raw: Partial<SeekSettings> = { settingsRev: 16, denseWeight: 0.80, recencyHalfLifeDays: 270, navTitleBoost: 0.5 };
         migrateSettings(raw);
-        expect(raw.settingsRev).toBe(14);            // not stamped back to 13
+        expect(raw.settingsRev).toBe(16);            // not stamped back to 15
         expect(raw.denseWeight).toBe(0.80);          // and no rev<8 or rev-13 dense move re-fired
         expect(raw.recencyHalfLifeDays).toBe(270);   // nor the rev-9 half-life move
         expect(raw.navTitleBoost).toBe(0.5);         // nor the rev-12 title remap
@@ -197,28 +205,28 @@ describe('migrateSettings — rev 9 Recency High half-life 270→90', () => {
         migrateSettings(raw);
         expect(raw.recencyHalfLifeDays).toBe(90);
         expect(raw.recencyEpsilon).toBe(0.1); // ε was never the problem — untouched
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('leaves Off/Default installs (180) alone — only the exact old High value moves', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 8, recencyEpsilon: 0.04, recencyHalfLifeDays: 180 };
         migrateSettings(raw);
         expect(raw.recencyHalfLifeDays).toBe(180);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('leaves an unpersisted half-life undefined (→ DEFAULT_SETTINGS 180 in onload)', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 8 };
         migrateSettings(raw);
         expect(raw.recencyHalfLifeDays).toBeUndefined();
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('does not re-move a deliberate later 270 for an install already at rev 9', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 9, recencyHalfLifeDays: 270 };
         migrateSettings(raw);
         expect(raw.recencyHalfLifeDays).toBe(270); // past rev 9 — the user's choice is preserved
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('leaves a pre-rev-5 install that hits BOTH the rev-5 eps clause and this one coherent', () => {
@@ -235,7 +243,7 @@ describe('migrateSettings — rev 9 Recency High half-life 270→90', () => {
         migrateSettings(raw);
         expect(raw.recencyEpsilon).toBe(0);       // rev-5: retires the always-on tiebreaker
         expect(raw.recencyHalfLifeDays).toBe(90); // rev-9: still fires — inert while eps is 0
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 });
 
@@ -273,7 +281,7 @@ describe('migrateSettings — rev 10 hub-routing removal', () => {
         const raw = { settingsRev: 9, hubBonus: 0.15 } as Partial<SeekSettings> & { hubBonus?: number };
         migrateSettings(raw);
         expect('hubBonus' in raw).toBe(false);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('does NOT touch persisted recency choices (defaults reach only unpersisted keys)', () => {
@@ -282,7 +290,7 @@ describe('migrateSettings — rev 10 hub-routing removal', () => {
         expect(raw.recencyEpsilon).toBe(0);
         expect(raw.recencyHalfLifeDays).toBe(180);
         expect(raw.recencyKey).toBe('modified');
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 });
 
@@ -291,7 +299,7 @@ describe('migrateSettings — rev 11 specificity-boost removal', () => {
         const raw = { settingsRev: 10, specificityBoost: 0.05 } as Partial<SeekSettings> & { specificityBoost?: number };
         migrateSettings(raw);
         expect('specificityBoost' in raw).toBe(false);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.settingsRev).toBe(15);
     });
 
     it('drops a hand-tuned S too — the key has no consumer left', () => {
@@ -303,21 +311,21 @@ describe('migrateSettings — rev 11 specificity-boost removal', () => {
     it('leaves an install already at rev 11 alone', () => {
         const raw = { settingsRev: 11, denseWeight: 0.85 } as Partial<SeekSettings>;
         migrateSettings(raw);
-        expect(raw.settingsRev).toBe(13);
-        expect(raw.denseWeight).toBe(0.85);
+        expect(raw.settingsRev).toBe(15);
+        expect(raw.denseWeight).toBe(0.9);
     });
 });
 
 describe('migrateSettings — rev 12 title-bonus stages', () => {
-    it('maps the old Default 0.5 → 0.25 and old High 0.8 → 0.5 (no chaining)', () => {
+    it('keeps a rev-11 Default on Default and High on High, through rev 12 and rev 15', () => {
         const d: Partial<SeekSettings> = { settingsRev: 11, navTitleBoost: 0.5 };
         const h: Partial<SeekSettings> = { settingsRev: 11, navTitleBoost: 0.8 };
         migrateSettings(d); migrateSettings(h);
-        expect(d.navTitleBoost).toBe(0.25);
-        expect(h.navTitleBoost).toBe(0.5);
-        expect(d.settingsRev).toBe(13);
+        expect(d.navTitleBoost).toBe(0.15);
+        expect(h.navTitleBoost).toBe(0.25);
+        expect(d.settingsRev).toBe(15);
     });
-    it('keeps Off and hand-tuned values, and does not re-run at rev 12', () => {
+    it('keeps Off and hand-tuned values, and a rev-12 High takes only the rev-15 step', () => {
         for (const v of [0, 0.3, 0.7]) {
             const raw: Partial<SeekSettings> = { settingsRev: 11, navTitleBoost: v };
             migrateSettings(raw);
@@ -325,7 +333,7 @@ describe('migrateSettings — rev 12 title-bonus stages', () => {
         }
         const raw: Partial<SeekSettings> = { settingsRev: 12, navTitleBoost: 0.5 };
         migrateSettings(raw);
-        expect(raw.navTitleBoost).toBe(0.5);
+        expect(raw.navTitleBoost).toBe(0.25);
     });
     it('upgrades from rev 9 / 10 / 11 identically (stage values remap, unpersisted stays undefined)', () => {
         for (const rev of [9, 10, 11]) {
@@ -334,22 +342,22 @@ describe('migrateSettings — rev 12 title-bonus stages', () => {
             const o: Partial<SeekSettings> = { settingsRev: rev, navTitleBoost: 0 };
             const u: Partial<SeekSettings> = { settingsRev: rev };
             for (const r of [d, h, o, u]) migrateSettings(r);
-            expect(d.navTitleBoost).toBe(0.25);
-            expect(h.navTitleBoost).toBe(0.5);
+            expect(d.navTitleBoost).toBe(0.15);
+            expect(h.navTitleBoost).toBe(0.25);
             expect(o.navTitleBoost).toBe(0);
-            expect(u.navTitleBoost).toBeUndefined(); // → DEFAULT_SETTINGS 0.25 in onload
-            expect(d.settingsRev).toBe(13);
+            expect(u.navTitleBoost).toBeUndefined(); // → DEFAULT_SETTINGS 0.15 in onload
+            expect(d.settingsRev).toBe(15);
         }
     });
-    it('is idempotent: a second load does not chain the old High 0.8 → 0.5 → 0.25', () => {
+    it('is idempotent: a second load does not chain High into Default', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 11, navTitleBoost: 0.8 };
         migrateSettings(raw);
         migrateSettings(raw);
-        expect(raw.navTitleBoost).toBe(0.5);
-        expect(raw.settingsRev).toBe(13);
+        expect(raw.navTitleBoost).toBe(0.25);
+        expect(raw.settingsRev).toBe(15);
     });
-    it('ships Default = 0.25', () => {
-        expect(DEFAULT_SETTINGS.navTitleBoost).toBe(0.25);
+    it('ships Default = 0.15', () => {
+        expect(DEFAULT_SETTINGS.navTitleBoost).toBe(0.15);
     });
 });
 
@@ -360,8 +368,8 @@ describe('migrateSettings — rev 13 + BM25F knob key removal', () => {
     it('a live rev-12 data.json gets the 0.85 repair and BM25F on', () => {
         const raw: Partial<SeekSettings> = { settingsRev: 12, denseWeight: 0.8, navTitleBoost: 0.25, recencyEpsilon: 0.04 };
         const s = Object.assign({}, DEFAULT_SETTINGS, migrateSettings(raw)) as SeekSettings;
-        expect(s.settingsRev).toBe(13);
-        expect(s.denseWeight).toBe(0.85);
+        expect(s.settingsRev).toBe(15);
+        expect(s.denseWeight).toBe(0.9);
         expect(s.bm25f).toBe(true);
     });
 
@@ -370,7 +378,45 @@ describe('migrateSettings — rev 13 + BM25F knob key removal', () => {
         const s = Object.assign({}, DEFAULT_SETTINGS, migrateSettings(raw)) as unknown as Record<string, unknown>;
         for (const k of ['bm25fTitle', 'bm25fAliases', 'bm25fProperties', 'bm25fBody', 'bm25fK1']) expect(k in s).toBe(false);
         expect(s.denseWeight).toBe(0.7);
-        expect(s.settingsRev).toBe(13);
+        expect(s.settingsRev).toBe(15);
         expect(migrateSettings(raw)).toEqual(raw);   // second pass: no-op
+    });
+});
+
+describe('migrateSettings — rev 15 title-bonus stages', () => {
+    it('moves a rev-14 Default 0.25 → 0.15 and High 0.5 → 0.25, once', () => {
+        const d: Partial<SeekSettings> = { settingsRev: 14, navTitleBoost: 0.25 };
+        const h: Partial<SeekSettings> = { settingsRev: 14, navTitleBoost: 0.5 };
+        for (const r of [d, h, d, h]) migrateSettings(r);
+        expect(d.navTitleBoost).toBe(0.15);
+        expect(h.navTitleBoost).toBe(0.25);
+    });
+    it('leaves Off, hand-tuned values, and a High picked at rev 15 alone', () => {
+        for (const v of [0, 0.3]) {
+            const raw: Partial<SeekSettings> = { settingsRev: 14, navTitleBoost: v };
+            migrateSettings(raw);
+            expect(raw.navTitleBoost).toBe(v);
+        }
+        const raw: Partial<SeekSettings> = { settingsRev: 15, navTitleBoost: 0.25 };
+        migrateSettings(raw);
+        expect(raw.navTitleBoost).toBe(0.25);
+    });
+});
+
+describe('migrateSettings — rev 15 search strategy', () => {
+    it('moves Default 0.85 → 0.90 and Keyword 0.30 → 0.65, and matches the shipped default', () => {
+        const d: Partial<SeekSettings> = { settingsRev: 13, denseWeight: 0.85 };
+        const k: Partial<SeekSettings> = { settingsRev: 13, denseWeight: 0.3 };
+        for (const r of [d, k, d, k]) migrateSettings(r);
+        expect(d.denseWeight).toBe(DEFAULT_SETTINGS.denseWeight);
+        expect(d.denseWeight).toBe(0.9);
+        expect(k.denseWeight).toBe(0.65);
+    });
+    it('leaves hand-set values alone, and does not re-run at rev 15', () => {
+        for (const [settingsRev, denseWeight] of [[14, 0.7], [14, 1], [15, 0.85], [15, 0.3]]) {
+            const raw: Partial<SeekSettings> = { settingsRev, denseWeight };
+            migrateSettings(raw);
+            expect(raw.denseWeight).toBe(denseWeight);
+        }
     });
 });

@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { depluralize, foldDiacritics, MultiFieldBM25, DEFAULT_FIELD_BOOSTS, PREFIX_LAST_TOKEN, prefixLastTokenFor, FUZZY_BY_LENGTH, extractPropertiesText, extractHeadingsText, BM25_COVERAGE_POW } from './bm25';
 import type { Chunk } from './types';
+import { BM25F_PARAMS } from './bm25f';
 
 function makeChunk(id: string, title: string, content: string, tags: string[] = [], aliases: string[] = []): Chunk {
     return {
@@ -944,9 +945,9 @@ describe('link_terms fold into the content field (v10)', () => {
 
     it('an aliased wikilink TARGET matches via link_terms', () => {
         const meeting = makeChunk('a', 'Weekly Sync', 'met with Alex to discuss the roadmap');
-        meeting.link_terms = 'Alex Goel';
+        meeting.link_terms = 'Alex Chen';
         const idx = fitBM([meeting, makeChunk('b', 'Other', 'unrelated body text')]);
-        expect(idx.getScores('goel')[0]).toBeGreaterThan(0);
+        expect(idx.getScores('chen')[0]).toBeGreaterThan(0);
     });
 
     it('a body-less chunk still indexes its link_terms', () => {
@@ -1159,4 +1160,46 @@ describe('prefixLastTokenFor — configurable floor', () => {
         expect(f('g', 0, ['g'])).toBe(false);
         expect(f('andrei', 0, ['andrei', 'g'])).toBe(false);
     });
+});
+
+// Notes are split at letter→digit boundaries (FY27 also indexes fy and 27); queries are not.
+describe('letter→digit parts are index-side only', () => {
+    const chunks = [
+        makeChunk('a', 'Offsite', 'a long agenda with goals, owners, travel and food, plus one FY27 mention near the end'),
+        makeChunk('b', 'FY budget 27 items', 'fy budget review, 27 items'),
+        makeChunk('c', 'GPT basics', 'gpt gpu opt apt'),
+        makeChunk('d', '100 Days', '100 days of 2026'),
+        makeChunk('e', 'Cluster', 'the A100 nodes and gpt4 jobs'),
+        makeChunk('f', 'FY27 SDC Planning', 'planning offsite'),
+    ];
+    const at = (id: string) => chunks.findIndex(c => c.chunk_id === id);
+    for (const [name, bm25f] of [['BM25F', BM25F_PARAMS], ['per-field', undefined]] as const) {
+        const run = (q: string) => fitBM(chunks).getScoresWithCoverage(
+            q, { fuzzy: FUZZY_BY_LENGTH, prefix: PREFIX_LAST_TOKEN, bm25f });
+
+        it(`${name}: a part finds the id it came from`, () => {
+            expect(run('27').scores[at('a')]).toBeGreaterThan(0);
+            const { scores, coverage } = run('fy planning');
+            expect(scores[at('f')]).toBeGreaterThan(0);
+            expect(coverage[at('f')]).toBe(1);
+        });
+
+        it(`${name}: a typed id matches only itself`, () => {
+            for (const [q, hits] of [['fy27', ['a', 'f']], ['a100', ['e']], ['gpt4', ['e']], ['rtx9090', []]] as const) {
+                const { scores } = run(q);
+                expect(chunks.filter((_, i) => scores[i] > 0).map(c => c.chunk_id), q).toEqual([...hits]);
+            }
+        });
+
+        it(`${name}: the best exact id hit reaches the bound`, () => {
+            const { scores, bound } = run('fy27');
+            expect(Math.max(...scores) / bound).toBeCloseTo(1, 9);
+        });
+
+        it(`${name}: a half-typed id still prefix-matches`, () => {
+            const { scores } = run('fy2');
+            expect(scores[at('a')]).toBeGreaterThan(0);
+            expect(scores[at('d')]).toBe(0);
+        });
+    }
 });

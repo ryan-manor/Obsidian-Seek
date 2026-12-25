@@ -25,7 +25,12 @@ import { IndexStore } from '../index-store';
 import { SearchOrchestrator } from '../search';
 import { DEFAULT_SETTINGS } from '../types';
 import type { App } from 'obsidian';
-import type { LocalEmbedder } from '../embedder';
+import { EMBEDDING_DIM, type LocalEmbedder } from '../embedder';
+import { ACTIVE_MODEL_SPEC } from '../model-registry';
+
+// The result floor is fit to the real model's cosines; the fake vectors below are not on
+// that scale. Tests that cover the floor set their own.
+ACTIVE_MODEL_SPEC.matchScale = undefined;
 
 // ── fake Vault: an in-memory map is the entire Obsidian surface the index path reads ──
 // search.ts touches exactly: getMarkdownFiles / getFiles / getAbstractFileByPath /
@@ -69,8 +74,12 @@ export class FakeVault {
     private list(pred: (p: string) => boolean): TFile[] {
         return [...this.files].filter(([p]) => pred(p)).map(([p, f]) => this.tf(p, f));
     }
+    // One TFile per path with a live stat, as Obsidian keeps: a caller holding the object
+    // across an edit sees the new mtime.
+    private tfiles = new Map<string, TFile>();
     private tf(path: string, f: VFile): TFile {
-        const t = new TFile();
+        const t = this.tfiles.get(path) ?? new TFile();
+        this.tfiles.set(path, t);
         t.path = path;
         t.stat = { mtime: f.mtime, ctime: f.mtime, size: f.content.length };
         t.extension = path.split('.').pop() ?? '';   // `f.extension === 'base'` gate in search.ts
@@ -103,9 +112,9 @@ function fakeFileCache(content: string | null): { links?: Array<{ link: string; 
 // ── fake embedder: deterministic + content-derived ──────────────────────────
 // Byte-stable (re-embedding identical text yields the identical vector, so the
 // content-hash gate can be exercised) AND shared tokens raise cosine (so a
-// scenario can assert search RESULTS, not just index state). 384-d to match the
-// store's default embeddingDim.
-const DIM = 384;
+// scenario can assert search RESULTS, not just index state). The shipped width, to match
+// the store's default embeddingDim.
+const DIM = EMBEDDING_DIM;
 export function hashVec(text: string): Float32Array {
     const v = new Float32Array(DIM);
     for (const tok of text.toLowerCase().split(/\W+/)) {

@@ -13,9 +13,9 @@ const NOTE = [
     '---',
     'pageType: people',
     'aliases:',
-    '  - Alex',            // token already in base title "Alex Goel" -> dropped
+    '  - Alex',            // token already in base title "Alex Chen" -> dropped
     '  - RG',              // novel -> kept
-    'person: "[[Alex Goel]]"',   // tokens all in title/body -> deduped out of suffix
+    'person: "[[Alex Chen]]"',   // tokens all in title/body -> deduped out of suffix
     'role: Engineering Manager', // novel free-text prop -> kept, keyed
     'icon: lucide-user',   // MACHINERY key -> dropped
     'created: 2026-05-26', // ISO date value -> INERT, dropped',
@@ -24,19 +24,19 @@ const NOTE = [
     '---',
     '',
     '# Overview',
-    'Alex Goel manages the search and discovery team across several product areas.',
+    'Alex Chen manages the search and discovery team across several product areas.',
     '',
     '# Notes',
     'We met to discuss ranking quality and the upcoming evaluation milestone.',
 ].join('\n');
 
 describe('go-forward keyed dense channel', () => {
-    const chunks = chunker.chunkContent(NOTE, 'People/Alex Goel.md');
+    const chunks = chunker.chunkContent(NOTE, 'People/Alex Chen.md');
     const overview = chunks.find(c => c.heading_path.includes('Overview'))!;
 
     it('emits a chunk for the Overview section', () => {
         expect(overview).toBeTruthy();
-        expect(overview.title).toBe('Alex Goel | Alex | RG > Overview');
+        expect(overview.title).toBe('Alex Chen | Alex | RG > Overview');
     });
 
     it('keys surviving properties as `key: value`', () => {
@@ -54,18 +54,18 @@ describe('go-forward keyed dense channel', () => {
 
     it('dedups a property value whose tokens are all in title/body', () => {
         const { suffix } = goForwardDenseParts(overview);
-        // `person: [[Alex Goel]]` -> "Alex Goel", already in title+body -> no group
+        // `person: [[Alex Chen]]` -> "Alex Chen", already in title+body -> no group
         expect(suffix).not.toMatch(/person:/i);
     });
 
     it('per-chunk alias dedup: drops redundant aliases, keeps novel ones', () => {
         const { title } = goForwardDenseParts(overview);
-        expect(title).toBe('Alex Goel | RG > Overview');  // "Alex" dropped, "RG" kept
+        expect(title).toBe('Alex Chen | RG > Overview');  // "Alex" dropped, "RG" kept
     });
 
     it('embedInput composes denseTitle \\n\\n content \\n\\n keyed suffix', () => {
         const text = embedInput(overview);
-        expect(text.startsWith('Alex Goel | RG > Overview\n\n')).toBe(true);
+        expect(text.startsWith('Alex Chen | RG > Overview\n\n')).toBe(true);
         expect(text).toContain('pageType: people');
         expect(text).not.toContain('| Alex |');   // deduped alias absent from dense title
     });

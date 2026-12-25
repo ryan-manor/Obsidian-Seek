@@ -1,36 +1,23 @@
-// Main-thread client for the off-thread stage-1 binary scorer (binary-worker.ts).
+// Main-thread client for the off-thread stage-1 binary scorer (binary-worker.ts). It keeps the O(corpus)
+// scan off the renderer thread so typing stays smooth, and lets BM25 and recency run meanwhile.
 //
-// Goal: keep the renderer thread free of the O(corpus) sign-bit scan during a
-// search, so typing stays smooth as the vault grows. It is a JANK / scaling
-// move, not a latency one — the scan is only a few ms today, so the win is that
-// the main thread does BM25 + recency CONCURRENTLY while the worker scans (see
-// binaryCandidatesAsync), and that the scan never blocks the UI at scale.
+// Any failure (no worker, creation or message error, timeout, stale generation) resolves to null, and
+// the caller runs the same binaryCandidates() synchronously, so results are identical either way.
 //
-// It is purely additive: the worker computes the SAME binaryCandidates() the
-// synchronous path computes, and ANY failure (no worker, creation error, message
-// error, timeout, stale generation) resolves to null so the caller runs the
-// identical synchronous fallback. So results are bit-identical whether or not
-// the worker runs.
-//
-// Disabled on mobile: a second JS context + a per-generation copy of the packed
-// index shares the iPhone WebContent memory budget with no headroom, and the
-// scan is already cheap there — net-negative. The fallback is the shipped
-// behaviour, so mobile loses nothing.
+// Disabled on mobile: a second JS context plus a copy of the packed index would eat into the iPhone
+// WebContent memory budget, which has no headroom, and the scan is cheap there.
 import { isMobilePlatform } from './platform';
 import { binaryCandidates } from './binary';
 
-// Bundled worker source (esbuild IIFE), injected via define. Empty under
-// vitest/tsc — no DOM Worker there, and the worker stays disabled.
+// Bundled worker source, injected by esbuild. Empty under vitest/tsc, which leaves the worker disabled.
 declare const __BINARY_WORKER_SRC__: string;
 const WORKER_SRC: string =
     typeof __BINARY_WORKER_SRC__ !== 'undefined' ? __BINARY_WORKER_SRC__ : '';
 
-// Defensive ceiling: the scan is ~ms, so this only fires if the worker truly
-// hangs, in which case we fall back synchronously for that query.
+// The scan takes milliseconds, so this fires only when the worker hangs.
 const WORKER_TIMEOUT_MS = 1000;
 
-// Worker → main reply (see binary-worker.ts): 'result' carries indices, 'stale'
-// carries only the queryId. Structured clone hands us `any`, so we narrow.
+// Worker reply (binary-worker.ts): 'result' carries indices, 'stale' only the queryId.
 interface WorkerReply {
     type?: string;
     queryId?: number;
@@ -45,7 +32,6 @@ export class BinaryScorerWorker {
     private pending = new Map<number, (idx: number[] | null) => void>();
 
     constructor() {
-        // One line so a live smoke test can tell ACTIVE from (silent) fallback.
         const disabled = isMobilePlatform() ? 'mobile'
             : !WORKER_SRC ? 'no-src(dev/test)'
             : typeof Worker === 'undefined' ? 'no-Worker'
@@ -62,7 +48,7 @@ export class BinaryScorerWorker {
             this.worker.onerror = () => this.kill();
             this.worker.onmessageerror = () => this.kill();
         } catch {
-            // e.g. renderer CSP blocking blob: workers → synchronous fallback.
+            // For example a renderer CSP that blocks blob: workers.
             this.kill();
         }
     }
@@ -74,7 +60,6 @@ export class BinaryScorerWorker {
         const resolve = this.pending.get(msg.queryId);
         if (!resolve) return;
         this.pending.delete(msg.queryId);
-        // 'result' → indices; 'stale'/anything else → null (caller falls back).
         resolve(msg.type === 'result' && Array.isArray(msg.indices) ? msg.indices : null);
     }
 
@@ -86,11 +71,7 @@ export class BinaryScorerWorker {
         this.pending.clear();
     }
 
-    // Resolve one query's binary candidate indices off-thread, or null on any
-    // failure. NEVER rejects. `packed` is COPIED into the worker once per
-    // generation (structured clone — the main-thread buffer is untouched so the
-    // synchronous fallback stays available); per query only the small queryVec
-    // (+ optional mask) crosses the boundary.
+    // One query's candidate indices, or null on any failure. NEVER rejects.
     score(
         generation: number, queryVec: Float32Array, packed: Uint8Array,
         n: number, bytesPerVec: number, topN: number, mask: boolean[] | null,
@@ -98,8 +79,7 @@ export class BinaryScorerWorker {
         if (this.dead || !this.worker) return Promise.resolve(null);
         try {
             if (this.loadedGen !== generation) {
-                // COPY, not transfer: the main thread keeps activePacked for the
-                // fallback. postMessage without a transfer list structured-clones it.
+                // COPY, don't transfer: the main thread keeps `packed` for the synchronous fallback.
                 this.worker.postMessage({ type: 'load', generation, packed, n, bytesPerVec });
                 this.loadedGen = generation;
             }
@@ -111,8 +91,8 @@ export class BinaryScorerWorker {
                     if (this.pending.delete(queryId)) resolve(null);
                 }, WORKER_TIMEOUT_MS);
             });
-            // queryVec is COPIED (do NOT transfer — it's the embedder's cached
-            // vector, reused across queries). maskU8 we just built, so transfer it.
+            // queryVec is COPIED (do NOT transfer it: it is the embedder's cached vector, reused
+            // across queries). maskU8 was just built, so transfer it.
             this.worker.postMessage(
                 { type: 'score', queryId, generation, queryVec, topN, mask: maskU8 },
                 maskU8 ? [maskU8.buffer] : [],
@@ -127,9 +107,7 @@ export class BinaryScorerWorker {
     dispose(): void { this.kill(); }
 }
 
-// Stage-1 binary candidates via the worker when available, else synchronously.
-// Identical result either way (binaryCandidates is the shared function); the
-// Promise lets the caller overlap the scan with main-thread BM25/recency.
+// Stage-1 candidates via the worker when available, else synchronously. The result is the same.
 export function binaryCandidatesAsync(
     worker: BinaryScorerWorker | null,
     generation: number, queryVec: Float32Array, packed: Uint8Array,

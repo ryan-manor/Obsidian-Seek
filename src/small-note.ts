@@ -1,57 +1,32 @@
-// Small-note collapse (CHUNKER_VERSION 12).
+// Small-note collapse. The chunker splits on every heading, so a short note becomes several one-sentence
+// chunks that all open the same screen. This pass merges such a note into ONE chunk.
 //
-// The chunker splits on every H1-H6 regardless of note size, so a note that is
-// three headings with one sentence each becomes three chunks. Each one embeds
-// `title > heading`, a single sentence and the full keyed suffix; all three land
-// the user on the same screen, because the note is shorter than a screen. This
-// pass draws such a note back down to ONE chunk.
+//   - Only notes the chunker emitted as 2+ chunks; `.base` files are untouched.
+//   - Only when the WHOLE collapsed body is <= SMALL_NOTE_TOKENS by the model's own tokenizer, special
+//     tokens included. Small sections inside a bigger note stay as chunked.
+//   - The result has the note title (with aliases), an empty heading_path, and every section in document
+//     order preceded by its headings as plain text, so no heading word is lost.
 //
-// The rule, deliberately narrow:
-//   - only a note the chunker emitted as 2+ chunks (single-chunk notes and
-//     `.base` files are untouched),
-//   - only when the WHOLE collapsed body counts <= SMALL_NOTE_TOKENS by the
-//     model's own tokenizer (the count includes the 2 special tokens, so this is
-//     "under 64 real tokens"),
-//   - small sections inside a bigger note are left exactly as chunked today.
+// It must run BEFORE enforceTokenBudget, and every producer path (index, sidecar hydrate, live re-chunk)
+// must derive the same chunk_ids, so call packChunks below, never enforceTokenBudget directly.
 //
-// The collapsed chunk:
-//   title         the note title with aliases, no heading breadcrumb
-//   heading_path  []  (so title === the peeled base in goForwardDenseParts)
-//   content       every section in document order, each preceded by the heading
-//                 lines it sat under, as plain text. No heading word is lost: it
-//                 moves from the breadcrumb and the BM25 `headings` field into
-//                 the body, the same convention the chunker's own carry buffer
-//                 uses for sub-min sections ("the heading lives in the chunk
-//                 content, not its title").
-//
-// It runs BEFORE enforceTokenBudget, at the same choke point, because it needs
-// the tokenizer and because every producer path (index, sidecar hydrate, live
-// re-chunk) must derive the same chunk_ids. Call sites use packChunks below
-// rather than enforceTokenBudget directly.
-//
-// Eval (seek-eval-pack, 2026-11-11): merging at this size is inside the
-// harness's resolution on personal/483q in both channels. This ships on the
-// product argument above, not on a measured relevance win.
-//
-// Mirror: seek-eval-pack harness/small_note.py. Parity is pinned by
-// src/fixtures/small-note-parity.json, which both sides read.
+// Mirror: seek-eval-pack harness/small_note.py. src/fixtures/small-note-parity.json pins the parity.
 
 import type { Chunk } from './types';
+import { INDEX_EXP } from './dense-exp';
+import { activePassageSpec, paragraphPass } from './para-chunks';
 import { chunkIdFor } from './chunker';
-import { enforceTokenBudget, type CountTokens, type TokenBudgetResult } from './token-budget';
+import { enforceTokenBudget, memoCounter, type CountTokens, type TokenBudgetResult } from './token-budget';
 
 export const SMALL_NOTE_TOKENS = 64;
 
-// Cheap pre-filter so the tokenizer is only asked about plausible candidates.
-// 16 chars/token is far above any real text (prose runs ~4-5), so a body longer
-// than this cannot be under the token limit. Part of the rule, mirrored in Python.
+// Cheap pre-filter before the tokenizer. 16 chars/token is far above real text, so a longer body cannot be
+// under the limit. Part of the rule, mirrored in Python.
 export const SMALL_NOTE_MAX_CHARS = SMALL_NOTE_TOKENS * 16;
 
-// The collapsed body for one note's chunks, in order. A chunk's own heading is
-// not in its `content` (it lives in title/heading_path), so each chunk is
-// prefixed with the heading_path entries not already written for an earlier
-// chunk. Keyed by path PREFIX, not by text, so two different "Notes" headings
-// both survive while a shared parent is written once.
+// The collapsed body for one note's chunks, in order. Headings are not in a chunk's `content`, so prefix
+// each chunk with the heading_path entries not written yet. Keyed by path PREFIX, not by text: two
+// different "Notes" headings both survive, and a shared parent is written once.
 export function collapsedBody(chunks: Chunk[]): string {
     const written = new Set<string>();
     const pieces: string[] = [];
@@ -70,8 +45,7 @@ export function collapsedBody(chunks: Chunk[]): string {
     return pieces.join('\n\n');
 }
 
-// `Base | a1 | a2 > H1 > H2` -> `Base | a1 | a2`. The chunker builds the title
-// as titleWithAliases + ' > ' + heading_path.join(' > '), so the tail is exact.
+// `Base | a1 | a2 > H1 > H2` -> `Base | a1 | a2`.
 function noteTitle(c: Chunk): string {
     if (c.heading_path.length === 0) return c.title;
     const tail = ` > ${c.heading_path.join(' > ')}`;
@@ -96,11 +70,10 @@ function collapse(chunks: Chunk[], content: string): Chunk {
     };
 }
 
-// Collapse every qualifying note in `chunks` (any number of notes, in chunker
-// order). Non-qualifying chunks pass through object-identical and in place.
+// Collapse every qualifying note in `chunks` (whole notes, in chunker order). Other chunks pass through
+// as the same objects, in place.
 export async function collapseSmallNotes(chunks: Chunk[], countTokens: CountTokens): Promise<Chunk[]> {
-    // Group consecutive chunks by note. The chunker emits a note's chunks
-    // contiguously, and every call site passes whole notes.
+    // Consecutive chunks of one note: the chunker emits them contiguously.
     const groups: Chunk[][] = [];
     for (const c of chunks) {
         const last = groups[groups.length - 1];
@@ -113,7 +86,7 @@ export async function collapseSmallNotes(chunks: Chunk[], countTokens: CountToke
         const group = groups[g];
         if (group.length < 2 || group[0].note_path.endsWith('.base')) continue;
         const content = collapsedBody(group);
-        if (content.length > SMALL_NOTE_MAX_CHARS) continue;
+        if (content.length > SMALL_NOTE_MAX_CHARS * (INDEX_EXP.smallNote / SMALL_NOTE_TOKENS)) continue;
         candidates.push({ group: g, content });
     }
     if (candidates.length === 0) return chunks;
@@ -121,7 +94,7 @@ export async function collapseSmallNotes(chunks: Chunk[], countTokens: CountToke
     const counts = await countTokens(candidates.map(c => c.content));
     const replace = new Map<number, Chunk>();
     candidates.forEach((cand, i) => {
-        if (counts[i] <= SMALL_NOTE_TOKENS) replace.set(cand.group, collapse(groups[cand.group], cand.content));
+        if (counts[i] <= INDEX_EXP.smallNote) replace.set(cand.group, collapse(groups[cand.group], cand.content));
     });
     if (replace.size === 0) return chunks;
 
@@ -134,9 +107,11 @@ export async function collapseSmallNotes(chunks: Chunk[], countTokens: CountToke
     return out;
 }
 
-// The producer pipeline after chunkContent: small-note collapse, then the
-// 512-token budget. Every path that needs chunk_ids to match what indexing wrote
-// goes through this one function.
+// The producer pipeline after chunkContent: small-note collapse, the token budget, then paragraph passages
+// when that setting is on. Every path whose chunk_ids must match the index goes through this function.
 export async function packChunks(chunks: Chunk[], countTokens: CountTokens): Promise<TokenBudgetResult> {
-    return enforceTokenBudget(await collapseSmallNotes(chunks, countTokens), countTokens);
+    countTokens = memoCounter(countTokens);
+    const r = await enforceTokenBudget(await collapseSmallNotes(chunks, countTokens), countTokens, INDEX_EXP.tokenBudget);
+    const spec = INDEX_EXP.paraChunks ?? activePassageSpec();
+    return spec ? paragraphPass(r, countTokens, spec) : r;
 }

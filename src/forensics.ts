@@ -1,31 +1,15 @@
-// Crash forensics: synchronous localStorage breadcrumbs that survive process
-// death.
+// Crash forensics: localStorage breadcrumbs that survive process death. The NDJSON log is written
+// asynchronously, and an iOS memory kill doesn't wait for it. localStorage.setItem is synchronous,
+// so a beat written before a GPU dispatch is there even if that dispatch kills the process.
 //
-// Why this exists: the NDJSON logger's appends are async vault writes, and a
-// jetsam kill doesn't wait for them. The 2026-06-11 iPhone WebGPU reindex
-// death left ZERO log entries — no error, no embed tick, no visibility event;
-// the next session's init was the only evidence. localStorage.setItem is
-// synchronous: a beat written at the top of an embed flush is durable before
-// the dispatch that might kill the process even starts.
+// Every session opens a record that only a clean unload closes. An unclosed record at boot means the
+// process died; the last beats classify how (classifyCrash).
 //
-// The detection trick is absence: every session writes a record that only a
-// clean shutdown (plugin onunload) closes. On boot, an unclosed record from a
-// previous session means the process died. The last breadcrumb's visibility
-// state + what-was-running classifies the death (see CrashVerdict in types):
-// foreground+indexing reads as a memory-ceiling kill, hidden+indexing as iOS
-// background-GPU termination, hidden+idle as ordinary suspended-app eviction.
-//
-// Scope: localStorage is per-ORIGIN (capacitor://localhost on iOS), shared
-// across vaults in the same app — the same trap as the shared-IDB incident.
-// The storage key embeds the vault scope (appId) so two vaults' records can't
-// clobber each other. The deviceId key is intentionally NOT scoped (one
-// physical device = one id, already the logger's convention).
+// localStorage is shared by all vaults of the app, so the key includes the vault scope.
 
 import type { ForensicBreadcrumb, CrashDetectedEntry, CrashVerdict } from './types';
 
-// Ring capacity. Beats during a reindex arrive every flush (~100-300 ms on
-// WebGPU), so 40 entries ≈ the last 4-12 s of run-up — enough to see the
-// cadence (steady? stalling?) without rewriting a large blob every beat.
+// Beats come with every flush during a reindex, so this covers the last few seconds.
 const RING_CAP = 40;
 const KEY_PREFIX = 'seek-forensics:';
 
@@ -37,19 +21,14 @@ interface ForensicRecord {
     ring: ForensicBreadcrumb[];
 }
 
-// Beat types treated as "actively indexing" for the verdict. Kept as a list
-// (not a prefix match) so adding beats later forces a classification decision.
+// Beats that count as "indexing". A list, not a prefix match, so a new beat forces a decision.
 const INDEXING_BEATS = new Set(['index-start', 'index-flush', 'index-progress', 'index-drain']);
 
 export function classifyCrash(ring: ForensicBreadcrumb[]): CrashVerdict {
     const last = ring[ring.length - 1];
     if (!last || last.type === 'session-start') return 'unknown';
-    // "Indexing was active" = the last real activity beat is an indexing beat
-    // that isn't index-complete. Visibility beats don't overwrite activity, so
-    // scan back past them. webgpu-* lifecycle beats (device-created/lost/
-    // uncaptured-error) are likewise observations, not activity — a device-lost
-    // fired mid-reindex must not flip the verdict away from "indexing"; it
-    // shows up in the breadcrumb tail, which is where it discriminates.
+    // Find the last real activity. Visibility and webgpu-* beats are observations: a device loss
+    // mid-reindex must not turn the verdict away from "indexing".
     let activity: ForensicBreadcrumb | null = null;
     for (let i = ring.length - 1; i >= 0; i--) {
         const b = ring[i];
@@ -62,14 +41,14 @@ export function classifyCrash(ring: ForensicBreadcrumb[]): CrashVerdict {
         return last.vis === 'hidden' ? 'crash-while-indexing-hidden' : 'crash-while-indexing-foreground';
     }
     if (last.vis === 'hidden') return 'evicted-while-hidden';
+    if (activity?.type === 'engine-load-start') return 'crash-while-loading-foreground';
     return 'crash-foreground';
 }
 
 export class Forensics {
     private key: string;
     private record: ForensicRecord;
-    // localStorage can be unavailable (private mode, quota); forensics must
-    // never break the plugin, so all writes are best-effort behind this flag.
+    // localStorage can be unavailable or full; forensics must never break the plugin.
     private usable = true;
 
     constructor(scope: string, deviceId: string, sessionId: string) {
@@ -83,25 +62,20 @@ export class Forensics {
         };
     }
 
-    // Read the PREVIOUS session's record (if any), classify it, and take over
-    // the slot for this session. Returns a crash entry to log, or null when
-    // the prior session ended cleanly / never existed. Call once at onload,
-    // before the first beat.
+    // Take over the slot for this session and classify the previous one. Returns null if it ended
+    // cleanly or never existed. Call once at onload, before the first beat.
     bootInspect(): CrashDetectedEntry | null {
         let prior: ForensicRecord | null = null;
         try {
             const raw = window.localStorage.getItem(this.key);
             if (raw) prior = JSON.parse(raw) as ForensicRecord;
         } catch {
-            // Corrupt record: clear it so forensics recovers next session
-            // instead of being dead forever; only an unwritable localStorage
-            // disables the layer.
+            // Clear a corrupt record so the next session recovers.
             try { window.localStorage.removeItem(this.key); } catch { this.usable = false; }
         }
         this.beat('session-start');
         if (!prior || prior.cleanEnd) return null;
-        // A record from THIS device only — another device can't share an
-        // origin's localStorage, but guard anyway (corrupt/legacy data).
+        // The stored ring may be malformed.
         const ring = Array.isArray(prior.ring) ? prior.ring : [];
         const last = ring.length ? ring[ring.length - 1] : null;
         const gapSeconds = last
@@ -118,8 +92,7 @@ export class Forensics {
         };
     }
 
-    // Synchronous by design — must complete before the caller proceeds to the
-    // work that might kill the process. Never throws.
+    // Synchronous by design: it must finish before the work that might kill the process. Never throws.
     beat(type: string, detail?: ForensicBreadcrumb['detail']): void {
         const b: ForensicBreadcrumb = {
             t: new Date().toISOString(),
@@ -132,8 +105,7 @@ export class Forensics {
         this.persist();
     }
 
-    // Plugin onunload. Reload/disable/app-quit all pass through here; a
-    // session whose record still has cleanEnd=false at next boot died.
+    // Called from onunload, which covers reload, disable and quit.
     markCleanEnd(): void {
         this.record.cleanEnd = true;
         this.persist();

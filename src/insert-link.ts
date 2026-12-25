@@ -1,6 +1,4 @@
-// Link insertion from the search modal and seek:insert-link CLI. Builds vault-
-// respecting links via fileManager.generateMarkdownLink and inserts at the active
-// editor cursor.
+// Link insertion for the search modal and the seek:insert-link CLI.
 
 import { MarkdownView } from 'obsidian';
 import type { App, EditorPosition, TFile } from 'obsidian';
@@ -8,19 +6,19 @@ import type { App, EditorPosition, TFile } from 'obsidian';
 export interface BuildNoteLinkOpts {
     subpath?: string;
     alias?: string;
+    // Note the link goes into; decides the path style. Default: the active file.
+    sourcePath?: string;
 }
 
 export interface InsertLinkInEditorOpts {
+    // Insert here instead of into the active view.
+    view?: MarkdownView | null;
     from?: EditorPosition;
     to?: EditorPosition;
 }
 
-// The modal never aliases the link with the search text — deliberately no
-// search-text-as-alias mode. Auto-aliasing with the query would teach that
-// prose/sentence-shaped queries are good queries (they aren't; see the query
-// model in fusion.ts), so the display text stays the note's own name. An alias
-// remains available as an explicit choice via the CLI's `alias=` param.
-/** CLI alias: explicit `alias=` param only (default is a plain wiki link). */
+// The search text is deliberately never used as an alias: that would teach that sentence-shaped
+// queries are good queries. Only the CLI's explicit `alias=` param sets one.
 export function resolveInsertLinkAlias(explicitAlias?: string | null): string | undefined {
     const a = explicitAlias?.trim();
     return a || undefined;
@@ -33,18 +31,12 @@ export function headingSubpath(headingPath: string[] | undefined | null): string
     return `#${last}`;
 }
 
-// The subpath mirrors what a plain click on the same row would do (search-modal
-// openResult): a title-nav-gated result opens at the top of the doc, so its
-// link is the bare note ([[Note]]); any other result navigates to its matched
-// section, so the link carries the heading ([[Note#Section]]). Callers pass
-// the same titleNav verdict they would use to open the row — one behavior,
-// no setting.
+// A title-nav result (the query names the note) links the bare note, any other the section its
+// row shows. Pass only the title-nav verdict, not the full open decision: the rest of that
+// (open-position.ts) is about scrolling.
 //
-// One redundancy is collapsed: a LONE heading that duplicates the note's own
-// title is the classic "# Title" first line, and [[Note#Note]] both reads as
-// chrome and lands at the top anyway — so it drops to the bare note. A nested
-// path keeps its last segment even when it matches the title (that's a
-// deliberate mid-doc section, and the fragment is what finds it).
+// A lone heading equal to the note's title is its "# Title" line, so [[Note#Note]] becomes
+// [[Note]]. In a nested path the last segment stays even when it matches the title.
 export function resolveInsertLinkSubpath(
     headingPath: string[] | undefined | null,
     titleNavOpen: boolean,
@@ -64,14 +56,14 @@ function noteBasename(file: TFile): string {
 }
 
 export function buildNoteLink(app: App, file: TFile, opts?: BuildNoteLinkOpts): string {
-    const active = app.workspace.getActiveFile();
+    const sourcePath = opts?.sourcePath ?? app.workspace.getActiveFile()?.path;
     const subpath = opts?.subpath ?? '';
     const alias = opts?.alias;
 
-    if (active) {
+    if (sourcePath !== undefined) {
         return app.fileManager.generateMarkdownLink(
             file,
-            active.path,
+            sourcePath,
             subpath,
             alias ?? '',
         );
@@ -83,12 +75,27 @@ export function buildNoteLink(app: App, file: TFile, opts?: BuildNoteLinkOpts): 
     return `[[${pathPart}]]`;
 }
 
+// The note the user was in when they opened search. Focus in a sidebar pane (properties,
+// backlinks) makes that pane the active leaf, so fall back to the last-used leaf outside the
+// sidebars (main area or a popout window), at its last cursor position. Null when that leaf
+// is not a note: a link must not land in some other note behind it.
+export function insertAnchor(app: App): MarkdownView | null {
+    const active = app.workspace.getActiveViewOfType(MarkdownView);
+    if (active) return active;
+    const view = app.workspace.getMostRecentLeaf()?.view;
+    return view instanceof MarkdownView ? view : null;
+}
+
 export function insertLinkInEditor(
     app: App,
     link: string,
     opts?: InsertLinkInEditorOpts,
 ): { ok: true } | { ok: false; reason: string } {
-    const view = app.workspace.getActiveViewOfType(MarkdownView);
+    const view = opts?.view ?? app.workspace.getActiveViewOfType(MarkdownView);
+    // A given view can be closed while search is open. The modal checks for a moved one.
+    if (opts?.view && !app.workspace.getLeavesOfType('markdown').some((l) => l.view === opts.view)) {
+        return { ok: false, reason: 'the note was closed' };
+    }
     if (!view?.editor) return { ok: false, reason: 'no active editor' };
 
     const editor = view.editor;

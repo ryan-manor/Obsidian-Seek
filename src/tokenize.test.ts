@@ -1,11 +1,29 @@
 import { describe, it, expect } from 'vitest';
-import { seekTokenize, hasCjk, segmentCjkToken, splitCamel } from './tokenize';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { seekTokenize, hasCjk, segmentCjkToken, splitCamel, splitAlnum } from './tokenize';
 
 // Node ≥16 ships Intl.Segmenter with full ICU, so these tests exercise the
 // REAL segmentation path the Obsidian renderer (Electron/V8) uses. Exact
 // segment boundaries are ICU-dictionary-dependent and may shift across ICU
 // versions — tests assert structural properties (multiple terms, no giant
 // run, key words present), not the full segmentation.
+
+describe('seekTokenize — atoms', () => {
+    it('runs parallel to the tokens and names the smallest pieces each one spells', () => {
+        const spell = (s: string): Array<[string, string[]]> => {
+            const atoms: string[][] = [];
+            const toks = seekTokenize(s, { atoms });
+            expect(atoms.length).toBe(toks.length);
+            expect(toks).toEqual(seekTokenize(s));
+            return toks.map((t, i) => [t, atoms[i]]);
+        };
+        expect(spell('Wi-Fi setup')).toEqual([['Wi', ['Wi']], ['Fi', ['Fi']], ['WiFi', ['Wi', 'Fi']], ['setup', ['setup']]]);
+        expect(spell('theVerge')).toEqual([['theVerge', ['the', 'Verge']], ['the', ['the']], ['Verge', ['Verge']]]);
+        expect(spell('x/theVerge').at(-1)).toEqual(['xtheVerge', ['x', 'the', 'Verge']]);
+        spell('東京-tokyo ramen, v2.0');
+    });
+});
 
 describe('hasCjk', () => {
     it('detects Han, kana, and Hangul; passes Latin', () => {
@@ -22,8 +40,11 @@ describe('seekTokenize — Latin path: space/punct + \\p{Sm} delimiters', () => 
         // '+' is now a DELIMITER (2026-06-25 URL cleanup): \p{Sm} joined the
         // delimiter class so URL/query operators (= + ~) split instead of
         // locking into opaque tokens. Was ['Hybrid','search','BM25','+','dense'].
-        expect(seekTokenize('Hybrid search, BM25 + dense!')).toEqual(
+        expect(seekTokenize('Hybrid search, BM25 + dense!', { derived: false })).toEqual(
             ['Hybrid', 'search', 'BM25', 'dense']);
+        // Default stream adds the derived letter→digit parts of BM25 (2026-11-11).
+        expect(seekTokenize('Hybrid search, BM25 + dense!')).toEqual(
+            ['Hybrid', 'search', 'BM25', 'BM', '25', 'dense']);
     });
     it('does not fold case or touch diacritics (processTerm owns that)', () => {
         expect(seekTokenize('Café Zürich')).toEqual(['Café', 'Zürich']);
@@ -114,12 +135,14 @@ describe('seekTokenize — additive camelCase split', () => {
         expect(terms).toContain('theVerge');       // canonical preserved
         expect(terms).toContain('blogstheVerge');  // glue-join still fires alongside the split
     });
-    it('splits on the case cue but keeps letter-number ids whole', () => {
-        // r2/v2/SD500 must stay exact (fuzzy ladder + glue-join own them); only
-        // the CASE transition splits, never letter↔number.
-        expect(seekTokenize('GPT4')).toEqual(['GPT4']);
-        expect(seekTokenize('SD500')).toEqual(['SD500']);
-        expect(seekTokenize('graniteR2')).toEqual(['graniteR2', 'granite', 'R2']);  // case splits; R2 stays whole
+    it('splits on the case cue; letter→digit parts come only from splitAlnum', () => {
+        // The CANONICAL id stays exact (fuzzy ladder + glue-join own it); the
+        // camel split itself never cuts letter↔number. The letter→digit parts
+        // (2026-11-11) ride after the camel parts — see the splitAlnum block.
+        expect(splitCamel('GPT4')).toEqual([]);
+        expect(seekTokenize('GPT4')).toEqual(['GPT4', 'GPT']);
+        expect(seekTokenize('SD500')).toEqual(['SD500', 'SD', '500']);
+        expect(seekTokenize('graniteR2')).toEqual(['graniteR2', 'granite', 'R2']);  // R·2 both < 2 chars: nothing new
     });
     it('does NOT recover `verge` from a same-case glued domain stem (documented limit)', () => {
         // No case cue after the URL is lowercased — the HARD regime we skip. The
@@ -127,6 +150,74 @@ describe('seekTokenize — additive camelCase split', () => {
         const terms = seekTokenize('theverge.com');
         expect(terms).not.toContain('verge');
         expect(terms).toContain('theverge');
+    });
+});
+
+// ── letter→digit split (2026-11-11, additive) ─────────────────────────────
+// `FY27` was one opaque token: query `27`/`fy` could not reach it, and the title
+// boost's all-tokens gate failed on `FY27 SDC Planning` for "fy planning".
+describe('splitAlnum — letter→digit boundaries', () => {
+    it('splits letter→digit and keeps the canonical token first', () => {
+        expect(seekTokenize('FY27')).toEqual(['FY27', 'FY', '27']);
+        expect(seekTokenize('covid19')).toEqual(['covid19', 'covid', '19']);
+        expect(seekTokenize('gpt4o')).toEqual(['gpt4o', 'gpt', '4o']);   // digit→letter NOT split
+    });
+    it('drops parts under 2 chars, and emits nothing when none survive', () => {
+        expect(seekTokenize('ckg4')).toEqual(['ckg4', 'ckg']);
+        expect(seekTokenize('W35')).toEqual(['W35', '35']);
+        expect(seekTokenize('v2')).toEqual(['v2']);
+        expect(seekTokenize('r2')).toEqual(['r2']);
+    });
+    it('never splits digit→letter or a digit-led fragment (ordinals, decades, 1x1, hex)', () => {
+        for (const t of ['5th', '1990s', '3d', '1x1', '4b2c']) expect(seekTokenize(t)).toEqual([t]);
+    });
+    it('skips id/hash-like runs with more than 2 letter→digit boundaries', () => {
+        expect(splitAlnum('a1b2c3d4')).toEqual([]);
+        expect(seekTokenize('Q3FY26')).toEqual(['Q3FY26', 'Q3', 'FY26', 'FY', '26']);  // 2 boundaries: splits
+    });
+    it('splits on the union with camel boundaries and dedupes against camel parts', () => {
+        expect(seekTokenize('iPhone15')).toEqual(['iPhone15', 'i', 'Phone15', 'Phone', '15']);
+        expect(seekTokenize('fy27Planning')).toEqual(['fy27Planning', 'fy27', 'Planning', 'fy', '27']);
+        expect(splitAlnum('graniteR2', ['granite', 'R2'])).toEqual([]);
+    });
+    it('is derived-only: the canonical stream (chunker, bound, title denominator) is unchanged', () => {
+        expect(seekTokenize('FY27 SDC Planning', { derived: false })).toEqual(['FY27', 'SDC', 'Planning']);
+        expect(seekTokenize('W35, 2026', { derived: false })).toEqual(['W35', '2026']);
+    });
+});
+
+describe('letter→digit split — atoms and the alnum switch', () => {
+    it('atoms stay parallel with the tokens', () => {
+        const atoms: string[][] = [];
+        expect(seekTokenize('aup-FY27 iPhone15', { atoms }).length).toBe(atoms.length);
+    });
+    it('alnum:false drops only the letter→digit parts', () => {
+        expect(seekTokenize('theVerge FY27 gpt-4', { alnum: false })).toEqual(
+            ['theVerge', 'the', 'Verge', 'FY27', 'gpt', '4', 'gpt4']);
+    });
+});
+
+// ── TS↔Python byte parity (fixtures/tokenize-parity.json) ─────────────────
+// The SeekEval harness port (harness/seek_tokenize.py) must emit the identical
+// derived AND canonical streams; its `--parity` mode reads this same fixture. The
+// fixture is generated from THIS implementation and pinned here, so a tokenizer
+// change fails until it is regenerated (UPDATE_TOKENIZE_PARITY=1 npx vitest run
+// src/tokenize.test.ts) and the Python port re-checked against it.
+describe('seekTokenize — parity fixture', () => {
+    const path = fileURLToPath(new URL('./fixtures/tokenize-parity.json', import.meta.url));
+    const fixture = JSON.parse(readFileSync(path, 'utf8')) as {
+        cases: { text: string; derived: string[]; canonical: string[] }[];
+    };
+    it('matches the pinned derived + canonical streams', () => {
+        const actual = fixture.cases.map(c => ({
+            text: c.text,
+            derived: seekTokenize(c.text),
+            canonical: seekTokenize(c.text, { derived: false }),
+        }));
+        if (process.env.UPDATE_TOKENIZE_PARITY) {
+            writeFileSync(path, JSON.stringify({ ...fixture, cases: actual }, null, 2) + '\n');
+        }
+        expect(actual).toEqual(fixture.cases);
     });
 });
 
@@ -217,6 +308,13 @@ describe('seekTokenize — additive invariant (byte-identical canonical split)',
             'quote "word" end',
             'plain words only',
         ];
-        for (const c of cases) expect(seekTokenize(c)).toEqual(refSplit(c));
+        for (const c of cases) {
+            expect(seekTokenize(c, { derived: false })).toEqual(refSplit(c));
+            // Derived forms only ever ADD: the canonical tokens survive in order.
+            const derived = seekTokenize(c);
+            let j = 0;
+            for (const t of derived) if (t === refSplit(c)[j]) j++;
+            expect(j).toBe(refSplit(c).length);
+        }
     });
 });

@@ -1,22 +1,23 @@
 import esbuild from 'esbuild';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const prod = process.argv[2] === 'production';
 
-// Plugin version for the diagnostic report's per-init stamp (embedder.ts
-// PLUGIN_VERSION → InitEntry.pluginVersion). manifest.json is the version
-// source of truth (the promote/release flow rewrites it), so read it here —
-// the previous hand-maintained constant went stale and shipped 1.0.x public
-// builds stamped every report "v0.0.1".
+// A typo here would ship the default model, or only fail when the plugin loads.
+if (!['', 'jina', 'granite', 'eg2'].includes(process.env.SEEK_MODEL ?? '')) throw new Error(`unknown SEEK_MODEL '${process.env.SEEK_MODEL}'`);
+const modelBuild = process.env.SEEK_MODEL_BUILD;
+if (modelBuild && ((process.env.SEEK_MODEL || 'jina') !== 'jina' || !existsSync(`src/wgsl-selftest-jina-${modelBuild}.ts`))) {
+    throw new Error(`SEEK_MODEL_BUILD=${modelBuild}: needs the Jina model and src/wgsl-selftest-jina-${modelBuild}.ts`);
+}
+
+// manifest.json is the version source of truth (the release flow rewrites it), so read it here and don't
+// keep a constant that goes stale. Stamped into the diagnostic report (embedder.ts PLUGIN_VERSION).
 const pluginVersion = JSON.parse(readFileSync('manifest.json', 'utf8')).version;
 
-// Content hash of the BM25 analyzer sources + the MiniSearch version. Any edit
-// to tokenization / term processing / depluralize tables / field derivation —
-// or a MiniSearch upgrade — changes which tokens land in the persisted index's
-// postings, so this hash gates the persisted-index stamp (search.ts /
-// bm25.ts ANALYZER_VERSION): a changed analyzer auto-invalidates old blobs and
-// forces a refit, keeping a loaded index relevance-identical to a fresh fit.
+// Hash of the BM25 analyzer sources and the MiniSearch version: anything that can change the tokens in the
+// persisted index. A new hash invalidates stored BM25 snapshots and forces a refit (bm25.ts
+// ANALYZER_VERSION). It hashes raw text, so even a comment edit in these files refits every device.
 const analyzerVersion = createHash('sha256')
     .update(readFileSync('src/bm25.ts'))
     .update(readFileSync('src/tokenize.ts'))
@@ -25,11 +26,8 @@ const analyzerVersion = createHash('sha256')
     .digest('hex')
     .slice(0, 16);
 
-// Bundle the off-thread binary scorer to a standalone IIFE string, injected into
-// the main bundle via `define` (__BINARY_WORKER_SRC__). The main thread spins it
-// up from a Blob URL — Obsidian plugins ship a single main.js with no sidecar
-// file to load, so the worker source rides inline. It pulls in only the pure
-// compute (binary.ts + select.ts), so it stays tiny and obsidian-free.
+// Bundle the off-thread binary scorer to an IIFE string, injected via `define`. Obsidian plugins ship a
+// single main.js, so the worker source rides inline and is started from a Blob URL.
 const workerBuild = await esbuild.build({
     entryPoints: ['src/binary-worker.ts'],
     bundle: true,
@@ -43,10 +41,9 @@ const workerBuild = await esbuild.build({
 });
 const binaryWorkerSrc = workerBuild.outputFiles[0].text;
 
-// The Seek engine (compute option 'wgsl'): the hand-written WebGPU encoder, bundled
-// to an IIFE that sets globalThis.__seekWgsl, inlined into the runtime iframe's
-// child script (src/iframe-runner.ts buildChildScript). Lives under src/ so the
-// promotion valve carries it to the public repo with the rest of the source.
+// The Seek engine (compute option 'wgsl'): the hand-written WebGPU encoder, bundled to an IIFE that sets
+// globalThis.__seekWgsl and inlined into the iframe's child script (iframe-runner.ts buildChildScript).
+// Keep it under src/, so the promotion to the public repo includes it.
 const wgslEngineBuild = await esbuild.build({
     entryPoints: ['src/wgsl-engine/runtime-entry.js'],
     bundle: true,
@@ -81,6 +78,11 @@ const context = await esbuild.context({
         '__SEEK_ANALYZER_VERSION__': JSON.stringify(analyzerVersion),
         '__BINARY_WORKER_SRC__': JSON.stringify(binaryWorkerSrc),
         '__WGSL_ENGINE_SRC__': JSON.stringify(wgslEngineSrc),
+        // Default = Jina bc12full. SEEK_MODEL=eg2 / granite builds that spec (src/model-registry.ts).
+        ...(process.env.SEEK_MODEL ? { '__SEEK_MODEL__': JSON.stringify(process.env.SEEK_MODEL) } : {}),
+        // SEEK_MODEL_BUILD=bc12 picks a weight build of the Jina model (JINA_BUILDS).
+        ...(process.env.SEEK_MODEL_BUILD ? { '__SEEK_MODEL_BUILD__': JSON.stringify(process.env.SEEK_MODEL_BUILD) } : {}),
+        ...(process.env.SEEK_MODEL_DIR ? { '__SEEK_MODEL_DIR__': JSON.stringify(process.env.SEEK_MODEL_DIR) } : {}),
     },
 });
 
