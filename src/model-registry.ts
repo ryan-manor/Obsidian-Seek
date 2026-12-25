@@ -8,8 +8,8 @@
 //
 // `repo` is the index's drift identity (embedder.ts MODEL_ID), so pointing ACTIVE_MODEL_KEY at
 // another repo forces a full reindex. The sidecar version gate also checks identityRevision, so
-// devices can't mix vectors from different weights. Eviction matches on repo alone: files of an
-// older revision of the same repo stay cached.
+// devices can't mix vectors from different weights. When the shipped repo or revision changes,
+// append the new one to SHIPPED_MODELS, which is also what evicts the old one.
 
 import type { Dtype, SeekSettings } from './types';
 import type { MatchScale } from './dense-stats';
@@ -246,11 +246,26 @@ export function modelDownloadFiles(spec: ModelSpec, loadId: string): string[] | 
 
 export const TRANSFORMERS_CACHE_NAME = 'transformers-cache';
 
-// True if `url` is an HF model fetch for a repo other than keepRepo. Matches the repo as a path
-// segment so a repo that is a prefix of another is not confused with it.
-export function shouldEvictCacheUrl(url: string, keepRepo: string): boolean {
-    if (!url.includes('huggingface.co') || !url.includes('/resolve/')) return false;
-    return !url.includes(`/${keepRepo}/resolve/`);
+// Every model a public release has downloaded, oldest first; the last is this version's.
+// Append only, never edit an entry: the older ones are what eviction deletes. An old model can
+// only come back as a new commit, or vaults on the version in between delete it.
+export const SHIPPED_MODELS: readonly { repo: string; revision: string }[] = [
+    { repo: 'tooape/granite-embedding-97m-multilingual-r2-GBQ4-ONNX', revision: '54db88c5667bd79b4aea24ea6027a7ef45a7bbb5' },
+    { repo: 'tooape/jina-embeddings-v5-text-nano-retrieval-seek-GBQ4-ONNX', revision: 'd5bfc03a884dd627a7083bfe9e8b76981bec3a54' },
+];
+
+// True if `url` is an HF model fetch for the exact commit an earlier release shipped. Vaults on one
+// device share the cache and may run different Seek versions, so anything this version does not
+// know (a newer model, another plugin's) is kept. So is the running model (a granite build).
+export function shouldEvictCacheUrl(
+    url: string,
+    active: Pick<ModelSpec, 'repo' | 'revision'>,
+    shipped: typeof SHIPPED_MODELS = SHIPPED_MODELS,
+): boolean {
+    return shipped.slice(0, -1).some(old => {
+        const running = old.repo === active.repo && (!active.revision || active.revision === old.revision);
+        return !running && isCacheUrlForRepo(url, old.repo) && url.includes(`/resolve/${old.revision}/`);
+    });
 }
 
 export interface EvictionResult { seen: number; deleted: number }
@@ -280,18 +295,18 @@ export async function deleteModelCaches(
     return { seen: reqs.length, deleted };
 }
 
-// Delete cached files of every repo except keepRepo. Best-effort: with no visible cache it
+// Delete cached files of models earlier releases shipped. Best-effort: with no visible cache it
 // returns {0,0} and the OS reclaims the old bytes. The caller logs `seen`.
 export async function evictStaleModelCaches(
     caches: CacheStorage,
-    keepRepo: string,
+    active: Pick<ModelSpec, 'repo' | 'revision'>,
 ): Promise<EvictionResult> {
     if (!(await caches.has(TRANSFORMERS_CACHE_NAME))) return { seen: 0, deleted: 0 };
     const cache = await caches.open(TRANSFORMERS_CACHE_NAME);
     const reqs = await cache.keys();
     let deleted = 0;
     for (const req of reqs) {
-        if (shouldEvictCacheUrl(req.url, keepRepo)) {
+        if (shouldEvictCacheUrl(req.url, active)) {
             if (await cache.delete(req)) deleted++;
         }
     }

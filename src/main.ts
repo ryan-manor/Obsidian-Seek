@@ -804,7 +804,7 @@ export default class SeekPlugin extends Plugin implements FlushHost, PollHost {
                 recordActiveBackend(entry.actualDevice);
                 await this.logger.append(entry);
                 await this.warnOnModelIndexDrift();
-                // CDN models only: ask for Cache API persistence and evict a previous model's bytes.
+                // CDN models only: ask for Cache API persistence and evict earlier releases' models.
                 // Works from the parent because the iframe is not sandboxed and shares the cache
                 // partition. cacheSeen === 0 in the log means the parent can't see that cache.
                 if (!localBase) {
@@ -813,7 +813,7 @@ export default class SeekPlugin extends Plugin implements FlushHost, PollHost {
                     catch { /* private mode / unsupported */ }
                     let evicted = { seen: 0, deleted: 0 };
                     try {
-                        if (typeof caches !== 'undefined') evicted = await evictStaleModelCaches(caches, spec.repo);
+                        if (typeof caches !== 'undefined') evicted = await evictStaleModelCaches(caches, spec);
                     } catch (e) {
                         await this.logger.appendError('model-evict', e);
                     }

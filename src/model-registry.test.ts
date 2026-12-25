@@ -1,6 +1,6 @@
 // Unit tests for the production model-delivery registry: active-spec selection
 // (debug override vs shipped default) and the parent-side Cache-API eviction that
-// reclaims a previous model's ~100 MB on a switch. Pure — no DOM/iframe; the Cache
+// reclaims the models of earlier releases. Pure — no DOM/iframe; the Cache
 // API is a structural fake injected as CacheStorage.
 
 import { describe, it, expect } from 'vitest';
@@ -11,6 +11,7 @@ import {
     JINA_BUILDS,
     MANUAL_FIRST_INDEX,
     MODEL_REGISTRY,
+    SHIPPED_MODELS,
     activeModelSpec,
     resolveOverrideSpec,
     shouldEvictCacheUrl,
@@ -19,7 +20,7 @@ import {
     deleteModelCaches,
 } from './model-registry';
 
-const ACTIVE_REPO = ML97_GBQ4.repo;
+const GRANITE_REPO = ML97_GBQ4.repo;
 // Only modelRepoOverride / modelRevisionOverride are read; the rest is irrelevant.
 const settings = (o: Partial<SeekSettings> = {}): SeekSettings => o as unknown as SeekSettings;
 
@@ -66,38 +67,62 @@ describe('the shipped model', () => {
     });
 });
 
+describe('SHIPPED_MODELS', () => {
+    // Fails when the model changes: append the new one, and leave the older entries alone.
+    it('ends with the model this version ships', () => {
+        const { repo, revision } = ACTIVE_MODEL_SPEC;
+        expect(SHIPPED_MODELS[SHIPPED_MODELS.length - 1]).toEqual({ repo, revision });
+    });
+
+    it('lists each model once, pinned to a commit', () => {
+        const ids = SHIPPED_MODELS.map(m => `${m.repo}@${m.revision}`);
+        expect(new Set(ids).size).toBe(ids.length);
+        for (const m of SHIPPED_MODELS) expect(m.revision).toMatch(/^[0-9a-f]{40}$/);
+    });
+});
+
 describe('shouldEvictCacheUrl', () => {
-    it('keeps the active repo, evicts other HF repos', () => {
-        expect(shouldEvictCacheUrl(hfUrl(ACTIVE_REPO), ACTIVE_REPO)).toBe(false);
-        expect(shouldEvictCacheUrl(hfUrl(ACTIVE_REPO, 'config.json'), ACTIVE_REPO)).toBe(false);
-        expect(shouldEvictCacheUrl(hfUrl('tooape/old-model'), ACTIVE_REPO)).toBe(true);
+    const at = (repo: string, sha: string) => `https://huggingface.co/${repo}/resolve/${sha}/x.onnx`;
+    const m = (repo: string, revision: string) => ({ repo, revision });
+
+    it('evicts an earlier model, keeps the active and unknown ones', () => {
+        expect(shouldEvictCacheUrl(at(GRANITE_REPO, ML97_GBQ4.revision!), ACTIVE_MODEL_SPEC)).toBe(true);
+        expect(shouldEvictCacheUrl(at(ACTIVE_MODEL_SPEC.repo, ACTIVE_MODEL_SPEC.revision!), ACTIVE_MODEL_SPEC)).toBe(false);
+        expect(shouldEvictCacheUrl(hfUrl('tooape/a-future-model'), ACTIVE_MODEL_SPEC)).toBe(false);
+        expect(shouldEvictCacheUrl(hfUrl('other-plugin/model'), ACTIVE_MODEL_SPEC)).toBe(false);
     });
 
-    it('ignores non-HF / non-resolve URLs (jsdelivr runtime, etc.)', () => {
-        expect(shouldEvictCacheUrl('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0', ACTIVE_REPO)).toBe(false);
-        expect(shouldEvictCacheUrl('https://example.com/whatever', ACTIVE_REPO)).toBe(false);
+    it('a new commit in the same repo evicts only the older commit', () => {
+        const shipped = [m('a/m', 'old'), m('a/m', 'new')];
+        expect(shouldEvictCacheUrl(at('a/m', 'old'), m('a/m', 'new'), shipped)).toBe(true);
+        expect(shouldEvictCacheUrl(at('a/m', 'new'), m('a/m', 'new'), shipped)).toBe(false);
+        expect(shouldEvictCacheUrl(at('a/m', 'newer'), m('a/m', 'new'), shipped)).toBe(false);
     });
 
-    it('matches the repo as a path segment (prefix-repo safety)', () => {
-        // keepRepo is a prefix of another repo: the longer repo must still be evicted,
-        // and the exact repo must still be kept.
-        expect(shouldEvictCacheUrl(hfUrl('tooape/granite-2'), 'tooape/granite')).toBe(true);
-        expect(shouldEvictCacheUrl(hfUrl('tooape/granite'), 'tooape/granite')).toBe(false);
+    it('keeps a newer commit of a repo it has retired', () => {
+        expect(shouldEvictCacheUrl(at(GRANITE_REPO, 'newer'), ACTIVE_MODEL_SPEC)).toBe(false);
+    });
+
+    it('never evicts the running model, nor the shipped one under an override', () => {
+        expect(shouldEvictCacheUrl(at(GRANITE_REPO, ML97_GBQ4.revision!), { repo: GRANITE_REPO, revision: null })).toBe(false);
+        expect(shouldEvictCacheUrl(at(GRANITE_REPO, ML97_GBQ4.revision!), ML97_GBQ4)).toBe(false);
+        const override = { repo: 'acme/x', revision: null };
+        expect(shouldEvictCacheUrl(at(ACTIVE_MODEL_SPEC.repo, ACTIVE_MODEL_SPEC.revision!), override)).toBe(false);
+        expect(shouldEvictCacheUrl(at('a/m', 'new'), override, [m('a/m', 'old'), m('a/m', 'new')])).toBe(false);
+    });
+
+    it('ignores non-HF URLs, and matches the repo as a path segment', () => {
+        expect(shouldEvictCacheUrl('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0', ACTIVE_MODEL_SPEC)).toBe(false);
+        expect(shouldEvictCacheUrl(at('a/m-2', 'x'), ACTIVE_MODEL_SPEC, [m('a/m', 'x'), m('b/n', 'y')])).toBe(false);
     });
 });
 
 describe('isCacheUrlForRepo', () => {
     it('matches HF resolve URLs for the repo, ignores others', () => {
-        expect(isCacheUrlForRepo(hfUrl(ACTIVE_REPO), ACTIVE_REPO)).toBe(true);
-        expect(isCacheUrlForRepo(hfUrl(ACTIVE_REPO, 'config.json'), ACTIVE_REPO)).toBe(true);
-        expect(isCacheUrlForRepo(hfUrl('tooape/other'), ACTIVE_REPO)).toBe(false);
-        expect(isCacheUrlForRepo('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0', ACTIVE_REPO)).toBe(false);
-    });
-
-    it('is the exact inverse of shouldEvictCacheUrl for HF model URLs', () => {
-        for (const url of [hfUrl(ACTIVE_REPO), hfUrl('tooape/granite-2'), hfUrl('tooape/granite')]) {
-            expect(isCacheUrlForRepo(url, 'tooape/granite')).toBe(!shouldEvictCacheUrl(url, 'tooape/granite'));
-        }
+        expect(isCacheUrlForRepo(hfUrl(GRANITE_REPO), GRANITE_REPO)).toBe(true);
+        expect(isCacheUrlForRepo(hfUrl(GRANITE_REPO, 'config.json'), GRANITE_REPO)).toBe(true);
+        expect(isCacheUrlForRepo(hfUrl('tooape/other'), GRANITE_REPO)).toBe(false);
+        expect(isCacheUrlForRepo('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0', GRANITE_REPO)).toBe(false);
     });
 });
 
@@ -122,52 +147,42 @@ function fakeCaches(urls: string[], present = true) {
 }
 
 describe('evictStaleModelCaches', () => {
-    it('deletes only stale-repo entries, keeps the active model + runtime', async () => {
-        const f = fakeCaches([
-            hfUrl(ACTIVE_REPO),
-            hfUrl(ACTIVE_REPO, 'config.json'),
-            hfUrl('tooape/old-model'),
-            hfUrl('tooape/older-still', 'tokenizer.json'),
+    it("deletes only earlier releases' models, keeps the active one, unknown ones and the runtime", async () => {
+        const keep = [
+            hfUrl(ACTIVE_MODEL_SPEC.repo),
+            hfUrl('tooape/a-future-model'),
             'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0',
-        ]);
-        const res = await evictStaleModelCaches(f.cs, ACTIVE_REPO);
-        expect(res.seen).toBe(5);
-        expect(res.deleted).toBe(2);                 // two stale repos
-        expect(f.remaining()).toContain(hfUrl(ACTIVE_REPO));
-        expect(f.remaining()).toContain('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0');
-        expect(f.remaining()).not.toContain(hfUrl('tooape/old-model'));
+        ];
+        const old = `https://huggingface.co/${GRANITE_REPO}/resolve/${ML97_GBQ4.revision}`;
+        const f = fakeCaches([...keep, `${old}/onnx/model_q4.onnx`, `${old}/config.json`]);
+        expect(await evictStaleModelCaches(f.cs, ACTIVE_MODEL_SPEC)).toEqual({ seen: 5, deleted: 2 });
+        expect(f.remaining()).toEqual(keep);
     });
 
     it('no-ops cleanly when the transformers cache is absent', async () => {
         const f = fakeCaches([], /* present */ false);
-        expect(await evictStaleModelCaches(f.cs, ACTIVE_REPO)).toEqual({ seen: 0, deleted: 0 });
-    });
-
-    it('first-ever load (only active repo cached) deletes nothing', async () => {
-        const f = fakeCaches([hfUrl(ACTIVE_REPO), hfUrl(ACTIVE_REPO, 'config.json')]);
-        const res = await evictStaleModelCaches(f.cs, ACTIVE_REPO);
-        expect(res).toEqual({ seen: 2, deleted: 0 });
+        expect(await evictStaleModelCaches(f.cs, ACTIVE_MODEL_SPEC)).toEqual({ seen: 0, deleted: 0 });
     });
 });
 
 describe('deleteModelCaches', () => {
-    it('deletes only the active repo, keeps other repos + runtime', async () => {
+    it('deletes only the given repo, keeps other repos + runtime', async () => {
         const f = fakeCaches([
-            hfUrl(ACTIVE_REPO),
-            hfUrl(ACTIVE_REPO, 'config.json'),
+            hfUrl(GRANITE_REPO),
+            hfUrl(GRANITE_REPO, 'config.json'),
             hfUrl('tooape/other-model'),
             'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0',
         ]);
-        const res = await deleteModelCaches(f.cs, ACTIVE_REPO);
+        const res = await deleteModelCaches(f.cs, GRANITE_REPO);
         expect(res.seen).toBe(4);
-        expect(res.deleted).toBe(2);                            // both active-repo entries
-        expect(f.remaining()).not.toContain(hfUrl(ACTIVE_REPO));
+        expect(res.deleted).toBe(2);                            // both of its entries
+        expect(f.remaining()).not.toContain(hfUrl(GRANITE_REPO));
         expect(f.remaining()).toContain(hfUrl('tooape/other-model'));
         expect(f.remaining()).toContain('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.2.0');
     });
 
     it('no-ops cleanly when the transformers cache is absent', async () => {
         const f = fakeCaches([], /* present */ false);
-        expect(await deleteModelCaches(f.cs, ACTIVE_REPO)).toEqual({ seen: 0, deleted: 0 });
+        expect(await deleteModelCaches(f.cs, GRANITE_REPO)).toEqual({ seen: 0, deleted: 0 });
     });
 });
