@@ -4,7 +4,7 @@ All notable changes to Seek are documented here. This project adheres to [Semant
 
 ## 2.0.0
 
-Seek 2.0 has a new embedding model, and still finds your notes when a device can't run it.
+Seek 2.0 has a new embedding model.
 
 **This update downloads a new model (about 150 MB per device) and needs a one-time reindex!**
 
@@ -38,7 +38,6 @@ Seek 2.0 has a new embedding model, and still finds your notes when a device can
 - Inserting a link puts it in the note you opened search from, and keeps the section heading.
 - A failed model download is retried by itself when you are back online.
 - Better ranking for half-typed words, compound words and Base files.
-- Notes with ids like `FY27` are also found by their parts, `fy` or `27`.
 - Moved notes keep their place in the index on your other devices.
 - Seek no longer gets stuck on a false "syncing" banner with a blank search after an update.
 
