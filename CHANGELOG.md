@@ -2,6 +2,18 @@
 
 All notable changes to Seek are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## 2.0.2
+
+### Fixed
+- Seek could empty its index when Obsidian started, and then had to index the vault again. This mostly affected vaults with the index sync file turned off, or with other plugins that load slowly.
+- Some properties and tags were missed, depending on how a note's frontmatter was written. Seek now reads frontmatter with Obsidian's own parser. Affected notes are updated by themselves, with no full reindex.
+- Result rows now show the date property you chose in settings.
+- If the GPU stopped responding, search could fail until a restart. Seek now recovers by itself in most cases.
+- Pressing Enter right after typing could open a result from the previous search.
+- Previews and highlights now work for words that start with a non-English letter, such as "über".
+- Folder filters with spaces, such as `path:"Daily notes"`, can be typed in full.
+- Renaming or editing a note while it was being indexed could leave an old result behind or miss the edit.
+
 ## 2.0.1
 
 After updating, open Seek once while online and run a search, so it can save what it needs for offline use.
