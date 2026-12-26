@@ -2,6 +2,10 @@
 
 All notable changes to Seek are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## 2.0.3
+
+Code cleanup for Obsidian's plugin review. Seek works the same as in 2.0.2.
+
 ## 2.0.2
 
 ### Fixed
