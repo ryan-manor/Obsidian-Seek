@@ -10,7 +10,7 @@
 
 import { processQueryTerm, depluralize, foldDiacritics } from './bm25';
 import { seekTokenize } from './tokenize';
-import { wordSource } from './word-match';
+import { nextWord, wordPattern } from './word-match';
 
 const K1 = 1.2;
 const B = 0.75;
@@ -30,8 +30,8 @@ export interface SentenceSpan {
 }
 
 export interface PassageTerm {
-    // Word-boundary prefix matcher over LOWERCASED text: `\b(?:alt1|alt2)\w*`, longest alternate
-    // first so the fuller form wins. Global, so callers must set lastIndex before each run.
+    // Matcher over LOWERCASED text, longest alternate first so the fuller form wins. Search with
+    // `nextWord` (word-match.ts), which applies the word boundaries; set lastIndex before each run.
     re: RegExp;
     idf: number;
 }
@@ -118,7 +118,7 @@ export function buildPassageTerms(
         alts.sort((a, b) => b.length - a.length);
         const f = idfOf(processed);
         out.push({
-            re: new RegExp(wordSource(alts), 'gu'),
+            re: wordPattern(alts),
             idf: f > 0 ? Math.log(1 + (1 - f) / f) : DEFAULT_IDF,
         });
     };
@@ -157,9 +157,9 @@ export function bestPassage(text: string, terms: PassageTerm[]): Passage | null 
         for (const t of terms) {
             let tf = 0;
             t.re.lastIndex = span.start;
-            let m: RegExpExecArray | null;
-            while (tf < MAX_TF && (m = t.re.exec(lower)) !== null && m.index < span.end) {
-                marks.push([m.index, m.index + m[0].length]);
+            let hit: [number, number] | null;
+            while (tf < MAX_TF && (hit = nextWord(t.re, lower)) !== null && hit[0] < span.end) {
+                marks.push(hit);
                 tf++;
             }
             if (tf > 0) {
@@ -198,7 +198,7 @@ export function passageWindow(
 }
 
 // One matcher over all terms, for marking the RENDERED snippet DOM (search-modal.ts
-// decorateSnippetMarks). Null when there is nothing to mark.
+// decorateSnippetMarks), through `nextWord`. Null when there is nothing to mark.
 export function markPattern(terms: PassageTerm[]): RegExp | null {
     if (terms.length === 0) return null;
     const body = terms.map(t => t.re.source).join('|');

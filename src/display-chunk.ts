@@ -13,6 +13,7 @@
 // Terms are the snippet's PassageTerm regexes, so a "hit" is what the snippet will mark.
 
 import type { PassageTerm } from './passage';
+import { nextWord } from './word-match';
 
 export const DISPLAY_POOL_DEPTH = 50;
 
@@ -28,7 +29,7 @@ export function distinctTermHits(text: string, terms: PassageTerm[]): number {
     let hits = 0;
     for (const t of terms) {
         t.re.lastIndex = 0;
-        if (t.re.test(lower)) hits++;
+        if (nextWord(t.re, lower)) hits++;
     }
     return hits;
 }

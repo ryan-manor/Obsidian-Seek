@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { segmentSentences, buildPassageTerms, bestPassage, passageWindow, markPattern } from './passage';
+import { nextWord } from './word-match';
 
 // Uniform IDF — tests that don't exercise weighting use this.
 const flatIdf = (): number => 0;
@@ -177,7 +178,9 @@ describe('markPattern', () => {
     it('is null for no terms and matches every term vocabulary globally', () => {
         expect(markPattern([])).toBeNull();
         const re = markPattern(buildPassageTerms('bread rising', flatIdf))!;
-        const hits = 'rising bread breads risings'.match(re);
+        const text = 'rising bread breads risings';
+        const hits: string[] = [];
+        for (let h = nextWord(re, text); h; h = nextWord(re, text)) hits.push(text.slice(h[0], h[1]));
         expect(hits).toEqual(['rising', 'bread', 'breads', 'risings']);
     });
 });

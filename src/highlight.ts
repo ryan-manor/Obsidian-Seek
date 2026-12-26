@@ -1,7 +1,7 @@
 // Pure computation for the in-note match highlight: finds the query tokens and returns char-offset
 // ranges for `eState.match`. No Obsidian imports, so it can be unit-tested.
 
-import { wordSource } from './word-match';
+import { nextWord, wordPattern } from './word-match';
 
 // Blank out regions that DON'T render as visible body text: frontmatter, embeds, the target half of
 // aliased wikilinks, code. Masked chars become spaces so the LENGTH is unchanged and offsets stay
@@ -60,12 +60,12 @@ export function buildHighlightRanges(
     const raw: Array<[number, number]> = [];
     for (const tok of tokens) {
         if (tok.length < 2 || stopwords.has(tok)) continue;
-        const re = new RegExp(wordSource([tok]), 'gu');
+        const re = wordPattern([tok]);
         re.lastIndex = lineStart;
-        let m: RegExpExecArray | null;
+        let hit: [number, number] | null;
         let count = 0;
-        while (count < MAX_OCCURRENCES && (m = re.exec(masked)) !== null && m.index < windowEnd) {
-            raw.push([m.index, m.index + m[0].length]);
+        while (count < MAX_OCCURRENCES && (hit = nextWord(re, masked)) !== null && hit[0] < windowEnd) {
+            raw.push(hit);
             count++;
         }
     }

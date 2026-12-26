@@ -13,6 +13,7 @@ import { ENGLISH_STOPWORDS } from './bm25';
 import { buildHighlightRanges } from './highlight';
 import { sanitizeSnippet } from './snippet';
 import { buildPassageTerms, markPattern } from './passage';
+import { nextWord } from './word-match';
 import { matchSignals, matchStrength, scaledMatchStrength } from './dense-stats';
 import { activeModelSpec } from './model-registry';
 import { titleNavCoverage } from './fusion';
@@ -104,17 +105,18 @@ function decorateSnippetMarks(root: HTMLElement, re: RegExp): void {
         const s = node.nodeValue ?? '';
         const lower = s.toLowerCase();
         re.lastIndex = 0;
-        let m: RegExpExecArray | null;
+        let hit: [number, number] | null;
         let last = 0;
         let frag: DocumentFragment | null = null;
-        while ((m = re.exec(lower)) !== null) {
+        while ((hit = nextWord(re, lower)) !== null) {
+            const [from, to] = hit;
             frag ??= doc.createDocumentFragment();
-            if (m.index > last) frag.appendChild(doc.createTextNode(s.slice(last, m.index)));
+            if (from > last) frag.appendChild(doc.createTextNode(s.slice(last, from)));
             const mark = doc.createElement('mark');
             mark.className = 'seek-snippet-mark';
-            mark.textContent = s.slice(m.index, m.index + m[0].length);
+            mark.textContent = s.slice(from, to);
             frag.appendChild(mark);
-            last = m.index + m[0].length;
+            last = to;
         }
         if (frag) {
             if (last < s.length) frag.appendChild(doc.createTextNode(s.slice(last)));
