@@ -2,6 +2,14 @@
 
 All notable changes to Seek are documented here. This project adheres to [Semantic Versioning](https://semver.org/).
 
+## 2.0.1
+
+After updating, open Seek once while online and run a search, so it can save what it needs for offline use.
+
+### Fixed
+- Seek could fail to load the search model offline, even though it was already downloaded. Seek now keeps everything it needs to load the model in its own storage. (#11)
+- On a connection with no working internet, such as plane or hotel Wi-Fi, loading the model could hang. Seek now uses its downloaded files first.
+
 ## 2.0.0
 
 Seek 2.0 has a new embedding model.
