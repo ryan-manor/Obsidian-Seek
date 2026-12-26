@@ -56,7 +56,7 @@ export class LivePlugin {
         const on = (name: string, fn: Handler): object => { this.handlers.set(name, fn); return {}; };
         const app = (s.orch as unknown as { app: { vault: object } }).app;
         Object.assign(s.vault, { on });
-        Object.assign(app, { workspace: { on, getActiveFile: () => this.active && s.vault.getAbstractFileByPath(this.active) } });
+        Object.assign(app, { workspace: { on, onLayoutReady: (fn: () => void) => fn(), getActiveFile: () => this.active && s.vault.getAbstractFileByPath(this.active) } });
         this.p = Object.assign(new (SeekPlugin as unknown as new () => object)(), {
             app, store: s.store, embedder: s.embedder, orchestrator: s.orch, settings: s.settings,
             logger: { deviceId: 'test', append: async () => {}, appendError: async (kind: string) => { this.errors.push(kind); } },

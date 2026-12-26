@@ -1394,11 +1394,6 @@ body.is-phone .modal-container .prompt.seek-native {
     font-weight: 600;
 }
 
-/* recency date picker dimmed while recency is Off */
-.seek-settings .seek-dimmed {
-    opacity: 0.45;
-}
-
 /* ---- Model: download spinner (indeterminate — no byte progress available) ---- */
 .seek-settings .seek-spinner {
     display: inline-block;

@@ -327,6 +327,11 @@ export function normalizeTypedFilters(text: string): string {
 
 // ---- committing filters (shared by both inputs) ----
 
+// The token at the end of the text: the last word, or a whole `path:"Daily notes"`.
+export function trailingToken(text: string): string {
+    return /(?:^|\s)(path:"[^"]*"?)$/i.exec(text)?.[1] ?? text.match(/\S*$/)![0];
+}
+
 // What filter (if any) one query token commits to:
 //   tag:/path:/after:/before:value  → that op
 //   #tag                            → a tag filter
@@ -336,6 +341,7 @@ export function pendingCommit(last: string): { op: PillOp; value: string; key?: 
     const tm = last.match(TOK_RE);
     if (tm && tm[2]) {
         const op = tm[1].toLowerCase() as PillOp;
+        if (op === 'path' && /^"[^"]*$/.test(tm[2])) return null;   // `path:"Daily` still being typed
         const value = op === 'path' ? tm[2].replace(/^"(.*)"$/, '$1') : tm[2];
         return value ? { op, value } : null;
     }
@@ -732,8 +738,7 @@ export class PillQueryField implements QueryInput {
             const lb = text.lastIndexOf('[');
             cut = lb >= 0 ? lb : text.length;
         } else {
-            const last = (text.match(/(\S*)$/)?.[1]) ?? '';
-            cut = text.length - last.length;
+            cut = text.length - trailingToken(text).length;
         }
         this.editEl.textContent = text.slice(0, cut);
         caretToEnd(this.editEl);
@@ -791,7 +796,7 @@ export class PillQueryField implements QueryInput {
         this.keyboard.observe(e);
 
         const text = this.readText();
-        const last = (text.match(/(\S*)$/)?.[1]) ?? '';
+        const last = trailingToken(text);
         const openSugg = this.sugg.open && this.sugg.items.length > 0;
         const accel = e.metaKey || e.ctrlKey;
 

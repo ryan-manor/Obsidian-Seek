@@ -147,6 +147,7 @@ export interface AppLocalFetchResult {
 }
 
 interface Pending {
+    type: string;
     resolve: (value: unknown) => void;
     reject: (error: Error) => void;
     timer?: number;
@@ -264,7 +265,7 @@ export class IframeRunner {
                     { code: 'TIMEOUT' },
                 ));
             }, timeoutMs);
-            this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+            this.pending.set(id, { type, resolve: resolve as (v: unknown) => void, reject, timer });
             this.iframe!.contentWindow!.postMessage({ id, type, payload }, '*');
         });
     }
@@ -346,14 +347,16 @@ export class IframeRunner {
         this.pending.clear();
     }
 
-    // Reject every in-flight RPC but leave the iframe attached. For WebGPU device loss: the error
-    // must not be 'DISPOSED', so that the caller recycles and retries.
+    // Reject the in-flight embeds, which would hang on a lost WebGPU device until the RPC timeout. Not
+    // 'DISPOSED', so that the index pass recycles and retries. A load or download goes on: the child
+    // moves to the CPU by itself.
     failInflight(message: string): void {
-        for (const [, p] of this.pending) {
+        for (const [id, p] of this.pending) {
+            if (p.type === 'load' || p.type === 'download') continue;
             if (p.timer) window.clearTimeout(p.timer);
-            p.reject(new Error(message));
+            this.pending.delete(id);
+            p.reject(Object.assign(new Error(message), { code: 'DEVICE_LOST' }));
         }
-        this.pending.clear();
     }
 }
 

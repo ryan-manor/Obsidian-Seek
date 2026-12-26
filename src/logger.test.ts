@@ -61,8 +61,8 @@ function installLocalStorage(): Map<string, string> {
     return map;
 }
 
-function makeApp(adapter: FakeAdapter): App {
-    return { vault: { adapter: adapter as unknown as DataAdapter } } as unknown as App;
+function makeApp(adapter: FakeAdapter, appId?: string): App {
+    return { vault: { adapter: adapter as unknown as DataAdapter }, appId } as unknown as App;
 }
 
 function initEntry(): InitEntry {
@@ -243,6 +243,18 @@ describe('SeekLogger cloned-device deviceId collision detection', () => {
         // Namespaced by pluginId (see logger.ts deviceGenKey doc) — both installs
         // here share pluginId 'seek', so they share this counter's key too.
         expect(ls.get('seek-device-gen-v1:seek')).toBe('1');
+    });
+
+    it('two vaults on one device do not read as a clone', async () => {
+        const [a, b] = [new FakeAdapter(), new FakeAdapter()];
+        const ids: string[] = [];
+        for (const [adapter, id] of [[a, 'vault-a'], [b, 'vault-b'], [a, 'vault-a'], [b, 'vault-b']] as const) {
+            const logger = new SeekLogger(makeApp(adapter, id), 'seek');
+            await logger.writeInit(initEntry());
+            ids.push(logger.deviceId);
+        }
+        expect(new Set(ids).size).toBe(1);
+        expect(ls.get('seek-device-id-v1')).toBe(ids[0]);
     });
 
     it('a fresh install with no prior generation never false-positives', async () => {

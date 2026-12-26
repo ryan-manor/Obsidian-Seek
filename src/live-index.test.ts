@@ -24,6 +24,26 @@ describe('edits', () => {
         expect(h.errors).toEqual([]);
     });
 
+    it('a note renamed while it is being embedded leaves nothing under the old name', async () => {
+        const embedBatch = h.s.embedder.embedBatch;
+        let renamed = false;
+        h.s.embedder.embedBatch = async (...a: Parameters<typeof embedBatch>) => {
+            if (!renamed) {
+                renamed = true;
+                const f = h.s.vault.getAbstractFileByPath('new.md')!;
+                h.rename('new.md', 'moved.md');
+                f.path = 'moved.md';   // Obsidian updates the TFile in place
+            }
+            return embedBatch(...a);
+        };
+        h.write('new.md', 'delta note about alpine gardening');
+        await h.wait(5 * MIN);
+        await h.wait(15 * MIN);
+        expect(renamed).toBe(true);
+        expect(await h.indexed('new.md')).toBeNull();
+        expect(await h.indexed('moved.md')).toContain('alpine gardening');
+    });
+
     it('a new note is indexed', async () => {
         h.write('new.md', 'delta note about alpine gardening');
         await h.wait(5 * MIN);

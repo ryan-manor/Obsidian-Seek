@@ -4,7 +4,7 @@
 // the contract for both forms and the invariants that distinguish them.
 
 import { describe, it, expect } from 'vitest';
-import { toBindForm, toDisplayForm } from './prop-normalize';
+import { lookupProp, toBindForm, toDisplayForm } from './prop-normalize';
 
 describe('toDisplayForm — canonical note name (basename only)', () => {
     it('passes plain scalar values through unchanged', () => {
@@ -71,5 +71,12 @@ describe('the two surfaces diverge exactly on path/alias breadth', () => {
     it('bind-form keeps path tokens; display-form does not', () => {
         expect(toBindForm(pathForm)).toContain('personal');
         expect(toDisplayForm(pathForm).toLowerCase()).not.toContain('personal');
+    });
+});
+
+describe('lookupProp', () => {
+    it('reads the note\'s own properties only, exact case first', () => {
+        expect(lookupProp({ rating: '4' }, 'Rating')).toBe('4');
+        for (const k of ['constructor', 'toString', '__proto__']) expect(lookupProp({ rating: '4' }, k)).toBeUndefined();
     });
 });

@@ -38,7 +38,7 @@ function boot(opts: { ready?: boolean } = {}) {
         await vi.advanceTimersByTimeAsync(500);
     };
     return {
-        type, search, ensure, appendError, statuses,
+        modal, type, search, ensure, appendError, statuses,
         unload: () => { loaded = false; },
         fail: (e: Error | null) => { failure = e; },
     };
@@ -94,6 +94,77 @@ describe('search modal model gate', () => {
         expect(h.statuses.at(-1)).toBe('Error: boom');
         await h.type('hong');
         expect(h.statuses.at(-1)).toBe('results');
+    });
+});
+
+describe('Enter before the results land', () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    function open() {
+        const h = boot();
+        const opened: string[] = [];
+        const m = h.modal as unknown as Record<string, unknown>;
+        m.renderResults = (r: unknown[]) => { m.currentResults = r; m.selectedIndex = 0; };
+        m.openResult = async (r: { note_path: string }) => { opened.push(r.note_path); };
+        m.insertLink = m.insertLinkFor = async () => { opened.push('link'); };
+        h.search.mockImplementation(async (q: string) => ({ results: [{ note_path: `${q}.md` }], entry: {} }) as never);
+        const enter = () => (m.openSelected as (n: boolean) => void).call(h.modal, false);
+        const start = (q: string) => (m.scheduleSearch as (q: string) => void).call(h.modal, q);
+        return { ...h, opened, enter, start };
+    }
+
+    it('opens the new top hit, not the previous query\'s', async () => {
+        const h = open();
+        await h.type('old');
+        h.start('new');
+        h.enter();
+        expect(h.opened).toEqual([]);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(h.opened).toEqual(['new.md']);
+        h.enter();
+        expect(h.opened).toEqual(['new.md', 'new.md']);
+    });
+
+    it('is cancelled by typing on', async () => {
+        const h = open();
+        await h.type('old');
+        h.start('new');
+        h.enter();
+        await h.type('newer');
+        expect(h.opened).toEqual([]);
+    });
+
+    it('is cancelled by typing on, even if the query is the same so far', async () => {
+        const h = open();
+        h.start('new');
+        h.enter();
+        h.start('new ');
+        await vi.advanceTimersByTimeAsync(500);
+        expect(h.opened).toEqual([]);
+    });
+
+    it('ignores the arrows, which would pick a row of the new results', async () => {
+        const h = open();
+        await h.type('old');
+        const m = h.modal as unknown as Record<string, unknown>;
+        m.currentResults = [{ note_path: 'a.md' }, { note_path: 'b.md' }];
+        m.shownCount = 2;
+        h.start('new');
+        (m.moveSelection as (d: number) => void).call(h.modal, 1);
+        expect(m.selectedIndex).toBe(0);
+    });
+
+    it('is dropped when the search fails', async () => {
+        const h = open();
+        await h.type('old');
+        h.search.mockRejectedValueOnce(new Error('boom'));
+        h.start('new');
+        h.enter();
+        await vi.advanceTimersByTimeAsync(500);
+        expect(h.opened).toEqual([]);
+        await h.type('next');
+        expect(h.opened).toEqual([]);
     });
 });
 

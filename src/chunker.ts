@@ -5,6 +5,7 @@
 // Sections are emitted WHOLE. enforceTokenBudget (token-budget.ts) is the only splitter: a second
 // one in front of it could slice a fence before the structure-aware one sees it.
 
+import { parseYaml } from 'obsidian';
 import type { Chunk, ChunkMeta, ChunkMetadata, BaseView } from './types';
 import { scanHeadings } from './atoms';
 import { toDisplayForm } from './prop-normalize';
@@ -14,7 +15,7 @@ import { seekTokenize } from './tokenize';
 import { extractInlineTags } from './tag-grammar';
 export type { Chunk, ChunkMeta, ChunkMetadata };
 
-const FRONTMATTER_RE = /^---\s*\n([\s\S]*?)\n---\s*\n/;
+const FRONTMATTER_RE = /^---\s*\n([\s\S]*?)\n---\s*(?:\n|$)/;   // $: a note may end at the closing fence
 
 // Path-salted chunk ids: the hash input is note_path + title + content (chunkIdFor).
 //
@@ -148,7 +149,7 @@ export class MarkdownChunker {
             // Not hashed by chunkIdFor.
             tags: mergeTags(extractTags(metadata), extractInlineTags(body)),
             aliases,
-            created: extractDate(metadata['created']),
+            created: extractDate(lookupKeyCI(metadata, 'created')),
             modified: modified ?? null,
             // pageType has no dedicated field: it is folded in here like any other scalar key.
             properties: extractProperties(metadata),
@@ -377,51 +378,24 @@ export class MarkdownChunker {
 
 // ---- frontmatter helpers ----
 
-// Intentionally minimal: only a few shapes are needed, and bundling a full YAML parser would add
-// about 50 KB.
-function parseFrontmatter(yaml: string): Record<string, unknown> {
-    const result: Record<string, unknown> = {};
-    const lines = yaml.split('\n');
-    let i = 0;
-    while (i < lines.length) {
-        const line = lines[i];
-        const m = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
-        if (!m) { i++; continue; }
-        const key = m[1];
-        const valueStr = m[2].trim();
-
-        if (valueStr === '') {
-            // Empty value: could be a block list. Read the "  - item" lines that follow.
-            const items: string[] = [];
-            let j = i + 1;
-            while (j < lines.length) {
-                const next = lines[j];
-                const listM = /^\s+-\s*(.+)$/.exec(next);
-                if (!listM) break;
-                items.push(stripQuotes(listM[1].trim()));
-                j++;
-            }
-            result[key] = items;
-            i = j;
-            continue;
-        }
-
-        if (valueStr.startsWith('[') && valueStr.endsWith(']')) {
-            const inner = valueStr.slice(1, -1).trim();
-            result[key] = inner ? inner.split(',').map(s => stripQuotes(s.trim())) : [];
-        } else {
-            result[key] = stripQuotes(valueStr);
-        }
-        i++;
-    }
-    return result;
+// Obsidian's own YAML parser, so Seek reads the frontmatter Obsidian shows. Invalid YAML yields nothing,
+// as it does in Obsidian.
+function parseFrontmatter(yaml: string): Record<string, string | string[]> {
+    try { return normalizeFrontmatter(parseYaml(yaml.replace(/\r/g, ''))); } catch { return {}; }
 }
 
-function stripQuotes(s: string): string {
-    if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
-        return s.slice(1, -1);
+// Every value as a string or a flat list of strings. Nested maps hold no usable value and become an
+// empty list, like an empty key.
+function normalizeFrontmatter(parsed: unknown): Record<string, string | string[]> {
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const usable = (v: unknown): boolean => v !== null && v !== undefined && typeof v !== 'object';
+    const out: Record<string, string | string[]> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+        out[key] = usable(value) ? String(value).trim()
+            : Array.isArray(value) ? (value.flat(Infinity) as unknown[]).filter(usable).map(v => String(v).trim())
+            : [];
     }
-    return s;
+    return out;
 }
 
 // Case-insensitive frontmatter KEY lookup. The parser keeps the author's casing while the skip lists
@@ -498,6 +472,28 @@ function extractDate(value: unknown): string | null {
     const s = String(value);
     const m = /(\d{4}-\d{2}-\d{2})/.exec(s);
     return m ? m[1] : null;
+}
+
+// Bump when frontmatter is read or used differently. Each device then re-queues, once, only the notes
+// frontmatterOutdated picks (search.ts requeueOutdatedFrontmatter); a CHUNKER_VERSION bump would make it
+// re-embed the whole vault.
+export const FRONTMATTER_REV = 2;
+
+// Does a stored row differ from what this build derives from `frontmatter`, Obsidian's cached parse?
+export function frontmatterOutdated(frontmatter: Record<string, unknown>, stored: ChunkMeta): boolean {
+    const { position: _position, ...rest } = frontmatter;   // older Obsidian adds it to the cache
+    const fm = normalizeFrontmatter(rest);
+    const aliases = extractAliases(fm);
+    const tagKey = (t: string): string => t.replace(/^#/, '').toLowerCase();
+    // A subset test: stored tags also hold the inline ones.
+    const storedTags = new Set(stored.metadata.tags.map(tagKey));
+    const list = (p: ChunkMetadata['properties']): string => JSON.stringify(Object.entries(p).filter(([k]) => k !== 'position').sort(([a], [b]) => (a < b ? -1 : 1)));
+    const base = stored.note_path.split('/').pop()!.replace(/\.md$/, '');
+    return extractTags(fm).some(t => tagKey(t) !== '' && !storedTags.has(tagKey(t)))
+        || aliases.join('\n') !== stored.metadata.aliases.join('\n')
+        || extractDate(lookupKeyCI(fm, 'created')) !== stored.metadata.created
+        || list(extractProperties(fm)) !== list(stored.metadata.properties)
+        || buildDenseSuffix(fm, [base, ...aliases].join(' | ')) !== (stored.denseSuffix ?? '');
 }
 
 // ---- dense frontmatter suffix ----

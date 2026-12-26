@@ -30,3 +30,17 @@ export function toDisplayForm(s: string): string {
         .replace(/\s+/g, ' ')
         .trim();
 }
+
+// Case-insensitive property lookup, exact case first.
+export function lookupProp(
+    props: Record<string, string | string[]> | undefined,
+    key: string,
+): string | string[] | undefined {
+    if (!props) return undefined;
+    if (Object.prototype.hasOwnProperty.call(props, key)) return props[key];   // not `constructor`
+    const lk = key.toLowerCase();
+    for (const k of Object.keys(props)) {
+        if (k.toLowerCase() === lk) return props[k];
+    }
+    return undefined;
+}

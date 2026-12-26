@@ -69,9 +69,9 @@ const ORPHAN_LOG_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 // localStorage is device-local and not synced, so two devices on one vault get distinct ids.
 const DEVICE_ID_KEY = 'seek-device-id-v1';
 // Generation of the init file this install last wrote; see detectCloneCollision.
-// Namespaced per plugin (deviceGenKey), unlike DEVICE_ID_KEY, which co-installed builds share on
-// purpose. The init file is per plugin, so a shared counter would read as a clone collision and
-// wipe the device id.
+// Namespaced per plugin and vault (deviceGenKey), unlike DEVICE_ID_KEY, which is shared on purpose.
+// The init file is per plugin and vault, and localStorage is not, so a shared counter would read as a
+// clone collision and wipe the device id.
 const DEVICE_GEN_KEY = 'seek-device-gen-v1';
 
 // crypto.randomUUID with a Math.random fallback.
@@ -138,7 +138,10 @@ export class SeekLogger {
 
     private logPath(): string { return `${this.logDir}/${LOG_PREFIX}${this.deviceId}.ndjson`; }
     private initPath(): string { return `${this.logDir}/${INIT_PREFIX}${this.deviceId}.json`; }
-    private deviceGenKey(): string { return `${DEVICE_GEN_KEY}:${this.pluginId}`; }
+    private deviceGenKey(): string {
+        const appId = (this.app as unknown as { appId?: string }).appId;
+        return `${DEVICE_GEN_KEY}:${this.pluginId}${appId ? `:${appId}` : ''}`;
+    }
 
     // Best-effort; creates only the leaf 'logs'.
     private async ensureDir(): Promise<void> {

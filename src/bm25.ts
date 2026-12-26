@@ -354,23 +354,24 @@ export function extractHeadingsText(chunk: ChunkMeta): string {
 // Frontmatter keys whose values are junk for any search surface. Shared with chunker.ts
 // buildDenseSuffix so the two can't disagree.
 export const MACHINERY_KEYS = new Set([
-    'icon', 'coordinates', 'cssclasses', 'cssclass', 'protected',
-    'version', 'completed', 'completeddate', 'position', 'banner', 'banner_y',
+    'icon', 'cssclasses', 'cssclass', 'position', 'banner', 'banner_y',
+    'coordinates',   // the Maps view's location property
 ]);
 
 // Keys left out of the properties field: machinery, plus keys with their own field or date filter.
 // Everything else is in. Compared lowercased, for scalar and list values alike.
 const PROPERTY_EXCLUDE_KEYS = new Set([
-    'tags', 'aliases', 'alias', 'created', 'modified', 'datelink',
+    'tags', 'aliases', 'alias', 'created', 'modified',
     ...MACHINERY_KEYS,
 ]);
 // Anchored at both ends: a bare date is dropped, but "2026-06-29 Milan departure" must stay.
 const PROPERTY_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
 const PROPERTY_NUM_RE = /^-?[\d., ]+$/;
+const PROPERTY_BOOL_RE = /^(?:true|false)$/i;
 
 // Property values as text for the `properties` field. Wikilinks become the target's basename
 // (toDisplayForm): path folders and doubled names would inflate a boosted field. Values that are only
-// a date or number are dropped; [key:value] filters still read those.
+// a date, number or true/false are dropped; [key:value] filters still read those.
 export function extractPropertiesText(chunk: ChunkMeta): string {
     const props = chunk.metadata?.properties;
     if (!props) return '';
@@ -380,7 +381,7 @@ export function extractPropertiesText(chunk: ChunkMeta): string {
         const items = Array.isArray(raw) ? raw : [raw];
         for (const item of items) {
             const v = toDisplayForm(String(item).replace(/^["']|["']$/g, ''));
-            if (!v || PROPERTY_DATE_RE.test(v) || PROPERTY_NUM_RE.test(v)) continue;
+            if (!v || PROPERTY_DATE_RE.test(v) || PROPERTY_NUM_RE.test(v) || PROPERTY_BOOL_RE.test(v)) continue;
             vals.push(v);
         }
     }

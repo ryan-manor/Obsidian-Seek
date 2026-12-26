@@ -24,7 +24,7 @@
 
 import type { ChunkMeta, QueryFilters, FilterContext, RecencyKeyChoice } from './types';
 import { parseDateMs, recencyDate } from './fusion';
-import { toBindForm } from './prop-normalize';
+import { toBindForm, lookupProp } from './prop-normalize';
 
 import { seekTokenize } from './tokenize';
 import { processQueryTerm } from './bm25';
@@ -271,20 +271,6 @@ function globToRegExp(glob: string): RegExp {
 // indexing.
 function normalizePropValue(s: string): string {
     return toBindForm(s);
-}
-
-// Case-insensitive property lookup, exact case first.
-function lookupProp(
-    props: Record<string, string | string[]> | undefined,
-    key: string,
-): string | string[] | undefined {
-    if (!props) return undefined;
-    if (props[key] !== undefined) return props[key];
-    const lk = key.toLowerCase();
-    for (const k of Object.keys(props)) {
-        if (k.toLowerCase() === lk) return props[k];
-    }
-    return undefined;
 }
 
 /**

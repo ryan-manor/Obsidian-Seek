@@ -195,3 +195,8 @@ describe('extractBaseDocs', () => {
         }
     });
 });
+
+it('accepts a view name that YAML reads as a number or a date', () => {
+    const docs = extractBaseDocs('views:\n  - type: table\n    name: 2026\n  - type: table\n    name: true\n', 'Bases/Years.base');
+    expect(docs.map(d => d.viewName)).toEqual([null, '2026', 'true']);
+});

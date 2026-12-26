@@ -490,10 +490,14 @@ export class LocalEmbedder {
         return this.runner.profile(batchSizes, seqBuckets, reps);
     }
 
-    // Reject in-flight iframe RPCs without tearing down, e.g. on WebGPU device loss. The embed
-    // catch then recycles and retries.
-    failInflight(message: string): void {
-        this.runner.failInflight(message);
+    // The WebGPU device died under us. Drop the dead engine, so that the next use loads a fresh one: an
+    // index pass recycles in its embed catch, a query goes through ensureModelLoaded.
+    deviceLost(): void {
+        this.runner.failInflight('webgpu device lost');
+        // During a load or recycle the child falls back by itself. A late event about a GPU that this
+        // load already gave up on must not take down the CPU engine.
+        if (this._loadPromise || !this._loaded || this._device !== 'webgpu') return;
+        this.teardown();
     }
 
     teardown(): void {

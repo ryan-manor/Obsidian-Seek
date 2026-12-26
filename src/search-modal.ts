@@ -28,6 +28,7 @@ import {
     isInsertableMarkdownFile,
     resolveInsertLinkSubpath,
 } from './insert-link';
+import { resultDate } from './result-date';
 
 // Mobile waits longer: the query embed runs on the render thread there (an iframe shares the event
 // loop), so every search fired while typing is costly.
@@ -81,24 +82,6 @@ export function isTitleNav(r: ScoredChunk, navTitleBoost: number): boolean {
 export function scrollLeafForOpen(leaf: { view: unknown }, r: ScoredChunk, decision: OpenDecision): void {
     const view = leaf.view;
     if (view instanceof MarkdownView) landEditorForOpen(view.editor, decision.openAt, r.start_line);
-}
-
-// "2026-05-19" from a created date, or '' if missing or unparseable. ISO on purpose: unambiguous in
-// every locale.
-// Date-only values are built as LOCAL midnight and formatted from local parts. `new
-// Date('2026-06-19')` is UTC midnight and rolls back a day west of UTC; toISOString() rolls back a
-// day east of it.
-function fmtCreated(iso: string | null): string {
-    if (!iso) return '';
-    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
-    const d = m
-        ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
-        : new Date(iso);
-    if (isNaN(d.getTime())) return '';
-    const y = d.getFullYear();
-    const mo = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${mo}-${day}`;
 }
 
 // The file basename without extension. Not chunk.title, which is the "Note > H1 > H2" embed string.
@@ -595,6 +578,15 @@ export class SeekSearchModal extends Modal {
     // so those keystrokes must not search again.
     private liveQuery: string | null = null;
 
+    // False from a change of the query until its search lands: the rows on screen are the previous query's.
+    private resultsLanded = false;
+    // Enter came before the results did: open the top hit when they land. Any change to the query cancels it.
+    private openOnLand: { newTab: boolean } | null = null;
+
+    private resultsPending(): boolean {
+        return this.liveQuery !== null && !this.resultsLanded;
+    }
+
     private scheduleSearch(query: string, immediate = false): void {
         // A CHANGED query invalidates the selection: a mid-list index carried into a new result set
         // would make Enter open whatever sits at the old rank.
@@ -605,7 +597,10 @@ export class SeekSearchModal extends Modal {
         this.onSearchActivity?.(true);
         this.armSettle();
         const trimmed = query.trim();
+        // Before the return below: typing on cancels a waiting Enter even if the query is the same so far.
+        this.openOnLand = null;
         if (trimmed && trimmed === this.liveQuery && !immediate) return;
+        this.resultsLanded = false;
         this.liveQuery = trimmed || null;
         if (this.timer != null) window.clearTimeout(this.timer);
         if (this.warmTimer != null) window.clearTimeout(this.warmTimer);
@@ -675,7 +670,11 @@ export class SeekSearchModal extends Modal {
             // Before renderResults, so a paint throw can't drop the event. `results` is deeper than
             // SearchEntry.fusedTop50 unless verboseTrace is on.
             this.onSearchEvent?.(entry, results);
+            this.resultsLanded = true;
             this.renderResults(results);
+            const open = this.openOnLand;
+            this.openOnLand = null;
+            if (open && results.length > 0) this.openSelected(open.newTab);
         } catch (e) {
             this.logger.appendError('seek-search:query', e).catch(() => {});
             if (id !== this.currentSearch || this.closed) return;
@@ -1019,20 +1018,20 @@ export class SeekSearchModal extends Modal {
         }
         row.breadcrumbEl.toggle(crumb.length > 0);
 
-        const created = fmtCreated(r.metadata?.created ?? null);
+        const date = resultDate(r.metadata, this.settings.createdProp);
         const tags = r.metadata?.tags ?? [];
-        const metaSig = created + '|' + tags.join(',');
+        const metaSig = (date ? `${date.label} ${date.date}` : '') + '|' + tags.join(',');
         if (row.metaEl.dataset.sig !== metaSig) {
             row.metaEl.dataset.sig = metaSig;
             row.metaEl.empty();
-            if (created) {
+            if (date) {
                 const c = row.metaEl.createSpan({ cls: 'seek-meta-created' });
-                c.createSpan({ cls: 'seek-meta-lbl', text: 'created ' });
-                c.appendText(created);
+                c.createSpan({ cls: 'seek-meta-lbl', text: `${date.label} ` });
+                c.appendText(date.date);
             }
-            if (created && tags.length) row.metaEl.createSpan({ cls: 'seek-meta-dot', text: '·' });
+            if (date && tags.length) row.metaEl.createSpan({ cls: 'seek-meta-dot', text: '·' });
             for (const t of tags) row.metaEl.createSpan({ cls: 'seek-meta-tag', text: `#${t}` });
-            row.metaEl.toggle(created.length > 0 || tags.length > 0);
+            row.metaEl.toggle(date !== null || tags.length > 0);
         }
 
         // Match % plus recency and title boost. Recency is never in the %; title is, but only for
@@ -1097,6 +1096,8 @@ export class SeekSearchModal extends Modal {
     // ---- keyboard selection model ----
 
     private moveSelection(dir: 1 | -1): void {
+        // The rows on screen belong to the previous query; moving would carry the index into the new ones.
+        if (this.resultsPending()) return;
         // No live results: ↑/↓ walk the recent-search rows.
         if (this.currentResults.length === 0) { this.moveRecentSelection(dir); return; }
         const next = Math.min(Math.max(0, this.selectedIndex + dir), this.currentResults.length - 1);
@@ -1126,6 +1127,7 @@ export class SeekSearchModal extends Modal {
     }
 
     private openSelected(newTab: boolean): void {
+        if (this.resultsPending()) { this.openOnLand = { newTab }; return; }
         // No live results: Enter re-runs the highlighted recent search, and newTab does not apply.
         if (this.currentResults.length === 0) { this.runSelectedRecent(); return; }
         const r = this.currentResults[this.selectedIndex];
@@ -1165,6 +1167,7 @@ export class SeekSearchModal extends Modal {
     // Shift+Enter: link to the selected result instead of opening it. Deliberately no alias (see
     // insert-link.ts).
     private insertSelectedLink(): void {
+        if (this.resultsPending()) return;
         const r = this.currentResults[this.selectedIndex];
         if (r) this.insertResultLink(r);
     }

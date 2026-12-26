@@ -89,6 +89,19 @@ describe('PillQueryField with an unfinished filter', () => {
         expect(edit.blurred).toBe(true);
     });
 
+    it('Space commits a quoted folder only once the quote is closed', () => {
+        const h = boot();
+        h.type('todo path:"Daily');
+        h.key(' ');
+        h.type('todo path:"Daily notes');
+        h.key(' ');
+        expect(edit.textContent).toBe('todo path:"Daily notes');
+        h.type('todo path:"Daily notes"');
+        h.key(' ');
+        expect(edit.textContent).toBe('todo ');
+        expect(h.last()).toBe('path:"Daily notes/*" todo');
+    });
+
     it('a seeded query is searched as written', () => {
         const h = boot();
         h.field.setQuery('[zzz');

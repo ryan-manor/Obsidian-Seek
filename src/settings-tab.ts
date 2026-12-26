@@ -637,17 +637,18 @@ export class SeekSettingTab extends PluginSettingTab {
         const recStage = recencyStageOf(this.s.recencyEpsilon);
         const rec = new Setting(adv)
             .setName('Recency bonus')
-            .setDesc('Gives a score bonus to newer notes based on a selected date type property, or file modified date. This is recommended if you have episodic notes which occur regularly around the same topics, like meetings or classes.');
+            .setDesc('Gives a score bonus to newer notes based on a selected date type property, or file modified date. This is recommended if you have episodic notes which occur regularly around the same topics, like meetings or classes. The date property is also shown on each result, even when the bonus is off.');
         this.addSegmented(rec, ['Off', 'Default', 'High'], recStage, (pick) => {
             void (async () => {
                 const v = RECENCY_VALUE[pick as Stage];
                 this.s.recencyEpsilon = v.eps;
                 this.s.recencyHalfLifeDays = v.hl;
                 await this.save();
-                this.rerender(); // update the diagram and the date picker
+                this.rerender(); // update the diagram
             })();
         });
-        // Disabled while recency is Off.
+        // Enabled even when recency is Off: the property is also the date on result rows (result-date.ts),
+        // and the field orders filter-only searches (browseOrder).
         const dateProps = enumerateDatePropertyNames(this.app);
         if (this.s.recencyKey === 'created' && !dateProps.includes(this.s.createdProp)) dateProps.unshift(this.s.createdProp);
         rec.addDropdown(dd => {
@@ -659,8 +660,6 @@ export class SeekSettingTab extends PluginSettingTab {
                 else { this.s.recencyKey = 'created'; this.s.createdProp = v.slice('prop:'.length); }
                 await this.save();
             });
-            dd.selectEl.disabled = recStage === 'Off';
-            if (recStage === 'Off') dd.selectEl.addClass('seek-dimmed');
         });
 
         const title = new Setting(adv)

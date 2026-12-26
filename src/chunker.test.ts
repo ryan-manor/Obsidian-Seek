@@ -482,11 +482,11 @@ describe('MarkdownChunker — dense frontmatter suffix (2026-06-18 frontmatter-i
         // the name-list is surgical: real free text + pageType survive
         expect(chunk.denseSuffix).toContain('hydrology');
         expect(chunk.denseSuffix).toContain('reference');
+        expect(chunk.denseSuffix).toContain('1.2.0');
         // text-valued machinery the date/number/url shape gates do NOT catch
         expect(chunk.denseSuffix).not.toContain('lucide');
         expect(chunk.denseSuffix).not.toContain('wide-page');
         expect(chunk.denseSuffix).not.toContain('callout');
-        expect(chunk.denseSuffix).not.toContain('1.2.0');
         expect(chunk.denseSuffix).not.toContain('gradient');
     });
 });

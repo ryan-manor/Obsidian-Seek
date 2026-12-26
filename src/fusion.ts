@@ -2,6 +2,7 @@
 
 import { depluralize, ENGLISH_STOPWORDS, foldDiacritics, prefixLastTokenFor } from './bm25';
 import { hasCjk, segmentCjkToken, seekTokenize } from './tokenize';
+import { lookupProp } from './prop-normalize';
 import { SYNONYM_WEIGHT } from './synonyms';
 import type { RecencyKeyChoice, ScoredChunk } from './types';
 
@@ -42,7 +43,7 @@ export function recencyDate(
     const meta = chunk?.metadata;
     if (key === 'modified') return meta?.modified ?? null;
     if (createdProp === 'created') return meta?.created ?? null;
-    const raw = meta?.properties?.[createdProp];
+    const raw = lookupProp(meta?.properties, createdProp);
     return (Array.isArray(raw) ? raw[0] : raw) ?? null;
 }
 

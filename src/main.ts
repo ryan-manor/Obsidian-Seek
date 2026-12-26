@@ -302,11 +302,7 @@ export default class SeekPlugin extends Plugin implements FlushHost, PollHost {
                 kind,
                 ...detail,
             });
-            // The in-flight embedBatch would hang on the dead device until the RPC timeout. Reject
-            // it now, as recoverable, so the embed catch rebuilds the device.
-            if (isUnexpectedGpuLoss(event) && !this.unloading) {
-                this.embedder.failInflight('webgpu device lost');
-            }
+            if (isUnexpectedGpuLoss(event) && !this.unloading) this.embedder.deviceLost();
         };
 
         // Bring the sign-bit store in line with the int8 store. Usually a no-op. Awaited because
@@ -334,6 +330,10 @@ export default class SeekPlugin extends Plugin implements FlushHost, PollHost {
         // computeDelta would otherwise read an empty store, mark the whole vault dirty and re-embed
         // what the sidecar already holds. Off the load path so plugin load never blocks.
         void (async () => {
+            // Obsidian loads plugins before it lists the vault. Any diff against that empty listing reads
+            // every note as deleted and wipes the index.
+            await new Promise<void>((resolve) => this.app.workspace.onLayoutReady(resolve));
+            if (this.unloading) return;
             let identityHandled = false;
             // Keep this span: it sets `busy` in the unload gate. Without it an idle or background unload
             // can tear the tokenizer down mid-hydrate, and later notes fall back to an on-device re-embed.
@@ -705,7 +705,7 @@ export default class SeekPlugin extends Plugin implements FlushHost, PollHost {
         window.localStorage.setItem(flagKey, '1');
         new Notice(
             `Seek: Obsidian Sync won't deliver the hidden index to a renamed config folder ("${configDir}"). ` +
-            "Set Seek's index location to “Visible folder” (Settings → Seek → Sync) to sync embeddings across your devices.",
+            "Set Seek's index location to “Vault root” (Settings → Seek → Index → Advanced settings) to sync embeddings across your devices.",
             12000,
         );
     }
@@ -1111,9 +1111,13 @@ export default class SeekPlugin extends Plugin implements FlushHost, PollHost {
             void this.flushQueue.enqueueIfDirty(f);
         }));
 
-        this.registerEvent(this.app.vault.on('create', (f) => {
-            if (f instanceof TFile && isIndexableFile(f, this.settings.indexBases)) this.flushQueue.created(f);
-        }));
+        // Once the vault is listed: Obsidian also fires 'create' for every existing file while loading.
+        this.app.workspace.onLayoutReady(() => {
+            if (this.unloading) return;
+            this.registerEvent(this.app.vault.on('create', (f) => {
+                if (f instanceof TFile && isIndexableFile(f, this.settings.indexBases)) this.flushQueue.created(f);
+            }));
+        });
         this.registerEvent(this.app.vault.on('delete', (f) => {
             if (!(f instanceof TFile) || !isIndexableFile(f, this.settings.indexBases)) return;
             this.flushQueue.removed(f.path);
@@ -1146,6 +1150,9 @@ export default class SeekPlugin extends Plugin implements FlushHost, PollHost {
         this.pushTaskContext('reconcile');
         try {
             if (MANUAL_FIRST_INDEX && (await this.store.count()).chunks === 0) return;
+            // Caught here: a failure must not cost the delta below.
+            await this.orchestrator.requeueOutdatedFrontmatter()
+                .catch(e => this.logger.appendError('requeueOutdatedFrontmatter', e).catch(() => {}));
             const { dirty, deleted } = await this.orchestrator.computeDelta();
             if (dirty.length === 0 && deleted.length === 0) return;
             await this.orchestrator.reindexDelta(dirty, deleted, { embed: false });

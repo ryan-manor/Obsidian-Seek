@@ -4,7 +4,7 @@
 // cover only the extracted pure logic, not rendering.
 
 import { describe, it, expect } from 'vitest';
-import { acceptInto, FilterHold, normalizeTypedFilters, propPillNumericError, serializeQuery, splitQuery, trailingCommit, withoutPendingFilter } from './query-field';
+import { acceptInto, FilterHold, normalizeTypedFilters, propPillNumericError, serializeQuery, splitQuery, trailingCommit, trailingToken, withoutPendingFilter } from './query-field';
 import { parseQuery } from './query-parser';
 
 describe('propPillNumericError (audit R2 #10)', () => {
@@ -203,4 +203,15 @@ describe('FilterHold', () => {
         expect(h.release('hong kong')).toBe(false);
         expect(h.searchable('hong kong [pag')).toBe('hong kong ');
     });
+});
+
+describe('trailingToken', () => {
+    it.each([
+        ['todo path:Work', 'path:Work'],
+        ['todo path:"Daily no', 'path:"Daily no'],
+        ['todo path:"Daily notes"', 'path:"Daily notes"'],
+        ['path:"Daily notes" foo', 'foo'],
+        ['path:"A b" path:"C d"', 'path:"C d"'],
+        ['todo ', ''],
+    ])('%s', (text, token) => { expect(trailingToken(text)).toBe(token); });
 });

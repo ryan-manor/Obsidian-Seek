@@ -10,6 +10,7 @@
 
 import { processQueryTerm, depluralize, foldDiacritics } from './bm25';
 import { seekTokenize } from './tokenize';
+import { wordSource } from './word-match';
 
 const K1 = 1.2;
 const B = 0.75;
@@ -22,7 +23,6 @@ const DEFAULT_IDF = 1.0;
 // pathological repetition.
 const MAX_TF = 32;
 
-const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export interface SentenceSpan {
     start: number;
@@ -103,7 +103,7 @@ export function segmentSentences(text: string): SentenceSpan[] {
 // Build the query's terms once per SEARCH. derived:false, because the glue-joined and camelCase
 // forms never appear as literal words in text. Each token matches both its lowercased surface form
 // and its processed form: "stories" → "story" needs the processed stem, "story" → "stories" needs
-// the `\w*` prefix.
+// the prefix match (word-match.ts).
 export function buildPassageTerms(
     query: string,
     idfOf: (processedTerm: string) => number,
@@ -118,7 +118,7 @@ export function buildPassageTerms(
         alts.sort((a, b) => b.length - a.length);
         const f = idfOf(processed);
         out.push({
-            re: new RegExp(`\\b(?:${alts.map(escapeRegExp).join('|')})\\w*`, 'g'),
+            re: new RegExp(wordSource(alts), 'gu'),
             idf: f > 0 ? Math.log(1 + (1 - f) / f) : DEFAULT_IDF,
         });
     };
@@ -202,5 +202,5 @@ export function passageWindow(
 export function markPattern(terms: PassageTerm[]): RegExp | null {
     if (terms.length === 0) return null;
     const body = terms.map(t => t.re.source).join('|');
-    return new RegExp(body, 'g');
+    return new RegExp(body, 'gu');
 }

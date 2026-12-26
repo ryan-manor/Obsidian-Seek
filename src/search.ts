@@ -6,7 +6,7 @@ import type { App } from 'obsidian';
 import { Notice, TFile } from 'obsidian'; // value imports: reindexDelta uses `instanceof TFile`; the quota gate toasts
 import type { Chunk, ChunkMeta, ScoredChunk, SearchEntry, IndexCompleteEntry, IndexProgressEntry, ResetEntry, DeltaApplyEntry, QueryFilters, FilterContext, SeekSettings, MemorySnapshot } from './types';
 import { snapshotMemory, memoryDelta, distributionStats } from './types';
-import { MarkdownChunker, cyrb53Hex } from './chunker';
+import { MarkdownChunker, cyrb53Hex, frontmatterOutdated, FRONTMATTER_REV } from './chunker';
 import { cleanDenseText } from './dense-clean';
 import { extractBaseDocs } from './base-extractor';
 import { bm25fParamsFrom, type Bm25fKnobs } from './bm25f';
@@ -101,12 +101,7 @@ const QUOTA_NOTICE_MIN_INTERVAL_MS = 5 * 60_000;
 const EXCLUDED_PATHS = new Set([
     'seek-report.md',
     'seek-report.json',
-    'spike-report.md',
 ]);
-const EXCLUDED_PREFIXES = [
-    'spike-init',
-    'seek-init',
-];
 
 // Honor Obsidian's "Excluded files" setting, which vault.getMarkdownFiles() ignores. The API is not
 // in the public typings: prefer metadataCache.isUserIgnored() (Obsidian's own matcher), and fall back
@@ -134,7 +129,6 @@ function isUserIgnored(app: App, path: string): boolean {
 // such a value could otherwise match nothing.
 export function shouldIndexPath(app: App, settings: SeekSettings, path: string): boolean {
     if (EXCLUDED_PATHS.has(path)) return false;
-    if (EXCLUDED_PREFIXES.some(p => path.startsWith(p))) return false;
     if (settings.honorIgnoredFolders && isUserIgnored(app, path)) return false;
     return true;
 }
@@ -611,6 +605,9 @@ export class SearchOrchestrator {
         // A file in flight. `remaining` counts unresolved chunks; the file commits when it hits 0.
         interface FileState {
             file: (typeof files)[number];
+            // Path at READ time, the one the chunks carry. A rename during the embed changes file.path; a record
+            // under the new path would strand the rows under the old one.
+            path: string;
             chunks: Chunk[];
             vectors: (Float32Array | null)[];
             remaining: number;
@@ -786,7 +783,7 @@ export class SearchOrchestrator {
                 ? fs.allChunkIds.filter(id => fs.keepIds!.has(id) || committedIds.has(id))
                 : chunks.map(c => c.chunk_id);
             await this.store.putBatchQuantized(chunks, derived, {
-                note_path: fs.file.path,
+                note_path: fs.path,
                 // Read-time snapshot, not fs.file.stat.mtime (see FileState.mtimeMs).
                 mtimeMs: fs.mtimeMs,
                 chunk_ids: recordIds,
@@ -838,7 +835,7 @@ export class SearchOrchestrator {
                 }
                 this.commitFailures.delete(p.fs.file.path);
                 // Quarantined files too: their record is written, so the drain must not feed them back.
-                committedFilePaths.push(p.fs.file.path);
+                committedFilePaths.push(p.fs.path);
             } catch (ce) {
                 // A closed store (onunload, or another instance deleting the DB) fails every later commit the same
                 // way. Abort the pass after one error; any other commit failure skips just that file.
@@ -948,7 +945,13 @@ export class SearchOrchestrator {
                     const gen = recycleGen;
                     await running.catch(() => { /* surfaces at the next flush */ });
                     recycled ||= gen !== recycleGen;
-                    if (!recycled || this.disposed || embedderDead) throw e;
+                    if (this.disposed || embedderDead) throw e;
+                    if (!recycled) {
+                        // A lost GPU drops the tokenizer with the model. Bring back just the tokenizer: the next
+                        // flush reloads the model, but one only comes if notes keep getting counted.
+                        if (this.embedder.loaded) throw e;
+                        await this.embedder.ensureTokenizer();
+                    }
                     return await this.embedder.tokenCounts(texts);
                 }
             } finally { tokenCountWaitMs += performance.now() - start; }
@@ -1184,7 +1187,7 @@ export class SearchOrchestrator {
             }
 
             const fs: FileState = {
-                file, chunks: embedChunks,
+                file, path: embedChunks[0].note_path, chunks: embedChunks,
                 vectors: new Array<Float32Array | null>(embedChunks.length).fill(null),
                 remaining: embedChunks.length, hadError: false, fileStart,
                 mtimeMs, contentHash,
@@ -1495,6 +1498,38 @@ export class SearchOrchestrator {
             return this.chunker.chunkBase(extractBaseDocs(content, path), path, modifiedIso);
         }
         return this.chunker.chunkContent(content, path, undefined, modifiedIso);
+    }
+
+    // After an update that reads more frontmatter, make the notes it affects read as changed, so the next
+    // drain re-chunks them. Once per device and FRONTMATTER_REV. Compares Obsidian's cached frontmatter
+    // with the stored chunks, so no note is read. The old rows stay searchable until replaced. Returns
+    // the count.
+    async requeueOutdatedFrontmatter(): Promise<number> {
+        const key = `seek:frontmatter-rev:${this.store.dbName}`;
+        try { if (this.app.loadLocalStorage(key) === FRONTMATTER_REV) return 0; }
+        catch { return 0; }   // can't record that it ran, so it would repeat on every load
+        const { n, uncached } = await this.coord.runExclusive(async () => {
+            const live = (await this.store.listFileRecords()).flatMap(rec => {
+                const f = this.app.vault.getAbstractFileByPath(rec.note_path);
+                return f instanceof TFile && f.extension === 'md' && rec.chunk_ids.length > 0 ? [{ rec, f }] : [];
+            });
+            const metas = await this.store.getChunkMetasByIds(live.map(({ rec }) => rec.chunk_ids[0]));
+            let n = 0, uncached = 0;
+            for (const { rec, f } of live) {
+                const cache = this.app.metadataCache.getFileCache(f);
+                if (!cache) uncached++;
+                const stored = metas.get(rec.chunk_ids[0]);
+                // No frontmatter in the cache can also mean invalid YAML: leave the row until the note is edited.
+                if (!cache?.frontmatter || !stored || !frontmatterOutdated(cache.frontmatter, stored)) continue;
+                // No hash and an impossible mtime: classifyFileDelta says 'dirty', also after a restart.
+                await this.store.putFileRecord({ ...rec, mtimeMs: -1, contentHash: undefined });
+                n++;
+            }
+            return { n, uncached };
+        });
+        // Obsidian had not cached every note yet: check again on the next load.
+        if (uncached === 0) try { this.app.saveLocalStorage(key, FRONTMATTER_REV); } catch { /* repeats; harmless */ }
+        return n;
     }
 
     // Diff the persisted index against the live vault; idempotent. dirty = indexable files that changed
@@ -2570,13 +2605,15 @@ export class SearchOrchestrator {
             // Loaded lazily, and outside the try: without a tokenizer the hydrate must fail, not report an empty
             // vault.
             await this.embedder.ensureTokenizer();
+            const mtimeMs = f.stat.mtime;   // before the read; see FileState.mtimeMs
             let content: string;
+            let chunks: Chunk[];
             try {
                 content = await this.app.vault.cachedRead(f);
+                chunks = this.chunksFor(content, f.path, new Date(mtimeMs).toISOString());
             } catch {
                 continue;
             }
-            let chunks = this.chunksFor(content, f.path, new Date(f.stat.mtime).toISOString());
             if (chunks.length === 0) continue;
             try {
                 chunks = (await packChunks(chunks, ts => this.embedder.tokenCounts(ts))).chunks;
@@ -2585,7 +2622,7 @@ export class SearchOrchestrator {
                 await this.logger.appendError(`reChunkLive-tokenBudget:${f.path}`, e);
                 continue;
             }
-            if (chunks.length > 0) out.push({ notePath: f.path, mtimeMs: f.stat.mtime, chunks, contentHash: cyrb53Hex(content) });
+            if (chunks.length > 0) out.push({ notePath: f.path, mtimeMs, chunks, contentHash: cyrb53Hex(content) });
         }
         return out;
     }
@@ -2839,13 +2876,15 @@ export class SearchOrchestrator {
         await this.embedder.ensureTokenizer();
         const notes: ReChunkedNote[] = [];
         for (const f of files) {
+            const mtimeMs = f.stat.mtime;   // before the read; see FileState.mtimeMs
             let content: string;
+            let chunks: Chunk[];
             try {
                 content = await this.app.vault.cachedRead(f);
+                chunks = this.chunksFor(content, f.path, new Date(mtimeMs).toISOString());
             } catch {
                 continue;
             }
-            let chunks = this.chunksFor(content, f.path, new Date(f.stat.mtime).toISOString());
             if (chunks.length === 0) continue;
             try {
                 chunks = (await packChunks(chunks, ts => this.embedder.tokenCounts(ts))).chunks;
@@ -2853,7 +2892,7 @@ export class SearchOrchestrator {
                 await this.logger.appendError(`dedupViaSidecar-tokenBudget:${f.path}`, e);
                 continue;
             }
-            if (chunks.length > 0) notes.push({ notePath: f.path, mtimeMs: f.stat.mtime, chunks, contentHash: cyrb53Hex(content) });
+            if (chunks.length > 0) notes.push({ notePath: f.path, mtimeMs, chunks, contentHash: cyrb53Hex(content) });
         }
         if (notes.length === 0) return files;
         // Already inside reindexDelta's runExclusive: call the engine directly, NOT hydrateSidecar, which would
@@ -2953,9 +2992,13 @@ export class SearchOrchestrator {
         await this.embedder.ensureTokenizer();
         const done = new Set<string>();
         for (const f of files) {
+            const mtimeMs = f.stat.mtime;   // before the read; see FileState.mtimeMs
             let content: string;
-            try { content = await this.app.vault.cachedRead(f); } catch { continue; }
-            let chunks = this.chunksFor(content, f.path, new Date(f.stat.mtime).toISOString());
+            let chunks: Chunk[];
+            try {
+                content = await this.app.vault.cachedRead(f);
+                chunks = this.chunksFor(content, f.path, new Date(mtimeMs).toISOString());
+            } catch { continue; }
             if (chunks.length === 0) continue;
             try {
                 chunks = (await packChunks(chunks, ts => this.embedder.tokenCounts(ts))).chunks;
@@ -2972,14 +3015,14 @@ export class SearchOrchestrator {
             // One atomic transaction, as in commitFile.
             try {
                 await this.store.putBatchQuantized(chunks, tiers.map(q => ({ q: q!, bin: signBitsFromInt8(q!.q) })),
-                    { note_path: f.path, mtimeMs: f.stat.mtime, chunk_ids: chunks.map(c => c.chunk_id), contentHash: cyrb53Hex(content) });
+                    { note_path: f.path, mtimeMs, chunk_ids: chunks.map(c => c.chunk_id), contentHash: cyrb53Hex(content) });
             } catch (e) {
                 // Don't abort the burst. The file stays out of `done` and goes through the normal embed path, whose
                 // catch classifies quota errors.
                 await this.logger.appendError(`carryOver-commit:${f.path}`, e);
                 continue;
             }
-            chunks.forEach((c, i) => sidecarSink.push({ id: c.chunk_id, tiers: tiers[i]!, mtime: f.stat.mtime }));
+            chunks.forEach((c, i) => sidecarSink.push({ id: c.chunk_id, tiers: tiers[i]!, mtime: mtimeMs }));
             if (oldRec) {
                 const newIdSet = new Set(chunks.map(c => c.chunk_id));
                 const stale = oldRec.chunk_ids.filter(id => !newIdSet.has(id));
@@ -3142,9 +3185,13 @@ export class SearchOrchestrator {
         const qStart = performance.now();
         // The zero vector is never scored (denseUsable is false); it only keeps the shapes below.
         const textOnly = this._textOnly;
-        const embedded = textOnly
-            ? { vector: new Float32Array(EMBEDDING_DIM), iframeLatencyMs: 0 }
-            : await this.embedder.embed(cleanDenseText(cleanedQuery));
+        const noVector = { vector: new Float32Array(EMBEDDING_DIM), iframeLatencyMs: 0 };
+        // A GPU lost mid-query must not blank the keyword results. The next query reloads the model.
+        const embedded = textOnly ? noVector
+            : await this.embedder.embed(cleanDenseText(cleanedQuery)).catch((e: unknown) => {
+                if ((e as { code?: string } | null)?.code !== 'DEVICE_LOST') throw e;
+                return noVector;
+            });
         let queryVec = embedded.vector;
         const dx = expOverride?.dense;
         const iframeEmbedMs = embedded.iframeLatencyMs;

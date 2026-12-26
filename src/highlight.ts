@@ -1,6 +1,8 @@
 // Pure computation for the in-note match highlight: finds the query tokens and returns char-offset
 // ranges for `eState.match`. No Obsidian imports, so it can be unit-tested.
 
+import { wordSource } from './word-match';
+
 // Blank out regions that DON'T render as visible body text: frontmatter, embeds, the target half of
 // aliased wikilinks, code. Masked chars become spaces so the LENGTH is unchanged and offsets stay
 // valid in `content`, which eState.match requires.
@@ -36,17 +38,14 @@ export function maskNonBodyText(content: string): string {
     return ch.join('');
 }
 
-const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 // Per-token cap, only to bound pathological repetition.
 const MAX_OCCURRENCES = 32;
 
 // Find EVERY occurrence of each query token in the chunk window, as [from,to] offsets into
 // `content`. All of them, because the snippet's passage may hold a later one.
 //
-// `\b<tok>\w*` anchors to a word START and runs to the word end, so "of" can't match inside
-// "professional" but "recommendation" catches "recommendations". Pass BM25's own `stopwords`, so
-// the highlight can't drift from the ranker.
+// Whole words from their start (word-match.ts). Pass BM25's own `stopwords`, so the highlight can't
+// drift from the ranker.
 //
 // The ranges feed a CodeMirror RangeSet, which silently mis-paints ranges that are out of order.
 // Tokens are scanned in QUERY order, so the result must be sorted, in bounds and disjoint.
@@ -61,7 +60,7 @@ export function buildHighlightRanges(
     const raw: Array<[number, number]> = [];
     for (const tok of tokens) {
         if (tok.length < 2 || stopwords.has(tok)) continue;
-        const re = new RegExp(`\\b${escapeRegExp(tok)}\\w*`, 'g');
+        const re = new RegExp(wordSource([tok]), 'gu');
         re.lastIndex = lineStart;
         let m: RegExpExecArray | null;
         let count = 0;

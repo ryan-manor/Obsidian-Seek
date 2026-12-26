@@ -74,7 +74,7 @@ export function extractBaseDocs(raw: string, path: string): BaseView[] {
 
     const views = Array.isArray(config.views) ? config.views : [];
     for (const view of views) {
-        const name = (view?.name ?? '').trim();
+        const name = String(view?.name ?? '').trim()   /* YAML reads `name: 2026` as a number */;
         const literals = new Set<string>();
         collectFilterLiterals(view?.filters, literals);
         if (!name || GENERIC_VIEW_NAMES.has(name.toLowerCase())) {
