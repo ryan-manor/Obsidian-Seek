@@ -489,42 +489,72 @@ function sliceAndRenormalize(vec, targetDim) {
 
 // tx.js 4.2.0 chains every session creation on one module-level promise with no rejection
 // handler, so one failed load makes every later one rethrow the first error. Give each attempt
-// a fresh module: the module map keys on the URL fragment, and fetch ignores it (no re-download).
+// a fresh module: a new blob URL, or for a CDN import a new fragment (fetch ignores it).
 //
-// Offline: tx.js 4.2.0's file discovery ignores the pinned revision and probes /resolve/main/,
-// while our files are cached under /resolve/<sha>/. When a request fails (network error or HTTP
-// error status), answer from transformers-cache, as-is and then with the pinned revision swapped in.
+// tx.js 4.2.0's file discovery ignores the pinned revision and probes /resolve/main/, while our
+// files are cached under /resolve/<sha>/. A commit's files never change, so answer those from
+// transformers-cache first: a dead connection can hang instead of failing. Anything else goes to
+// the network, then to the cache on a network error or an HTTP error status.
 const TX_CACHE_NAME = 'transformers-cache';
 function makeOfflineFetch(baseFetch, revision, openCache) {
     return async function offlineFetch(input, init) {
+        const url = typeof input === 'string' ? input : (input && (input.url || input.href)) || String(input);
+        const lookup = async (key) => {
+            try { return await (await openCache(TX_CACHE_NAME)).match(key); } catch (_) { return undefined; }
+        };
+        if (revision && revision !== 'main') {
+            const pinned = url.replace('/resolve/main/', '/resolve/' + revision + '/');
+            const hit = pinned.includes('/resolve/' + revision + '/') ? await lookup(pinned) : undefined;
+            if (hit) return hit;
+        }
         let res = null, err = null;
         try {
             res = await baseFetch(input, init);
             if (res.ok !== false) return res;
         } catch (e) { err = e; }
-        const url = typeof input === 'string' ? input : (input && (input.url || input.href)) || String(input);
-        let cache = null;
-        try { cache = await openCache(TX_CACHE_NAME); } catch (_) { cache = null; }
-        if (cache) {
-            const keys = [url];
-            if (revision && revision !== 'main' && url.includes('/resolve/main/')) {
-                keys.push(url.replace('/resolve/main/', '/resolve/' + revision + '/'));
-            }
-            for (const k of keys) {
-                let hit;
-                try { hit = await cache.match(k); } catch (_) { hit = undefined; }
-                if (hit) return hit;
-            }
-        }
+        const hit = await lookup(url);
+        if (hit) return hit;
         if (res) return res;
         throw err;
     };
 }
 
+// transformers.js itself, from transformers-cache like the model. The HTTP cache is not enough:
+// WebKit can fail a module import from it offline, and any browser may evict it. Null when
+// it can't be fetched or stored; the caller then imports from the CDN.
+async function runtimeBlob(url, openCache, doFetch) {
+    try {
+        const cache = await openCache(TX_CACHE_NAME);
+        let resp = await cache.match(url);
+        if (!resp) {
+            resp = await doFetch(url);
+            if (!resp.ok) return null;
+            try { await cache.put(url, resp.clone()); } catch (_) { /* best-effort */ }
+        }
+        return new Blob([await resp.arrayBuffer()], { type: 'text/javascript' });
+    } catch (_) { return null; }
+}
+
 let importGen = 0;
-async function freshTransformers(modelId, revision) {
+let runtime = null;
+async function importRuntime() {
     importGen++;
-    const mod = await import(CDN_URL + (importGen > 1 ? '#seek-gen-' + importGen : ''));
+    runtime = runtime || await runtimeBlob(CDN_URL, (n) => caches.open(n), (u) => fetch(u));
+    if (runtime) {
+        // A new URL is a new module instance. Not revoked: ORT's proxy worker starts from it later.
+        try {
+            const mod = await import(URL.createObjectURL(runtime));
+            if (mod.env && mod.AutoTokenizer) return mod;
+        } catch (_) { /* damaged, or blob imports are blocked */ }
+        // Drop it, or a damaged copy would fail every later load too.
+        runtime = null;
+        try { await (await caches.open(TX_CACHE_NAME)).delete(CDN_URL); } catch (_) { /* best-effort */ }
+    }
+    return import(CDN_URL + (importGen > 1 ? '#seek-gen-' + importGen : ''));
+}
+
+async function freshTransformers(modelId, revision) {
+    const mod = await importRuntime();
     const { pipeline: createPipeline, env, AutoTokenizer, AutoModel, Tensor } = mod;
     if (typeof caches !== 'undefined' && typeof env.fetch === 'function') {
         env.fetch = makeOfflineFetch(env.fetch, revision, (n) => caches.open(n));
@@ -626,8 +656,8 @@ async function wgslFetch(modelId, revision, file) {
 }
 
 // Fetch every file not in the cache yet, under the URLs wgslFetch, wgslBlob and transformers.js
-// look them up by. Fails on an HTTP error, a dropped connection, or stallMs without a byte;
-// finished files stay cached, so a retry carries on from there. A cache that refuses the write
+// look them up by. A full URL (the runtime) is used as is. Fails on an HTTP error, a dropped
+// connection, or stallMs without a byte; finished files stay cached, so a retry carries on from there. A cache that refuses the write
 // is not a failure: load() then fetches for itself. WebKit may buffer a whole file before
 // storing it.
 const DOWNLOAD_STALL_MS = 60000;
@@ -637,7 +667,8 @@ async function downloadModelFiles(modelId, revision, files, stallMs, openCache, 
     const done = { bytes: 0, fetched: 0 };
     if (!cache) return done;
     for (const file of files) {
-        const url = 'https://huggingface.co/' + modelId + '/resolve/' + (revision || 'main') + '/' + file;
+        const url = file.includes('://') ? file
+            : 'https://huggingface.co/' + modelId + '/resolve/' + (revision || 'main') + '/' + file;
         if (await cache.match(url)) continue;
         const ctl = new AbortController();
         let timer = null, netErr = null, gotBody = false, onStall;
@@ -1476,7 +1507,7 @@ window.addEventListener('message', async (event) => {
             if (!result.engine) result.engine = 'ort';
             result.wgslError = lastWgslError;
         } else if (data.type === 'download') {
-            result = await downloadModelFiles(data.payload.modelId, data.payload.revision, data.payload.files,
+            result = await downloadModelFiles(data.payload.modelId, data.payload.revision, [CDN_URL, ...data.payload.files],
                 DOWNLOAD_STALL_MS, (n) => caches.open(n), (u, o) => fetch(u, o));
         } else if (data.type === 'embed') {
             result = await embedText(data.payload.text);

@@ -168,8 +168,85 @@ describe('iframe child offline fetch — cache fallback (GH #11)', () => {
 
     it('passes a good response through, and an HTTP error when nothing is cached', async () => {
         const ok = { ok: true, status: 200 }, res404 = { ok: false, status: 404 };
-        await expect(makeOfflineFetch(async () => ok, SHA, open)('https://huggingface.co/org/model/resolve/main/config.json')).resolves.toBe(ok);
+        await expect(makeOfflineFetch(async () => ok, SHA, open)('https://huggingface.co/org/model/resolve/main/tokenizer.json')).resolves.toBe(ok);
         await expect(makeOfflineFetch(async () => res404, SHA, open)('https://huggingface.co/org/model/resolve/main/tokenizer.json')).resolves.toBe(res404);
+    });
+
+    it('answers a pinned file from the cache without the network, which may hang', async () => {
+        let calls = 0;
+        const hangs: F = () => { calls++; return new Promise(() => {}); };
+        const f = makeOfflineFetch(hangs, SHA, open);
+        await expect(f('https://huggingface.co/org/model/resolve/main/config.json')).resolves.toBe('CACHED_CONFIG');
+        await expect(f(pinned)).resolves.toBe('CACHED_CONFIG');
+        expect(calls).toBe(0);
+    });
+});
+
+// WebKit can fail a module import from its HTTP cache offline, so the child keeps
+// transformers.js in transformers-cache and imports it from a blob.
+describe('iframe child runtime cache', () => {
+    const CDN = 'https://example.com/cdn';
+    const script = buildChildScript(CDN, 384);
+    const start = script.indexOf('async function runtimeBlob');
+    const end = script.indexOf('\n}\n', start) + 2;
+    type Doc = (u: string) => Promise<Response>;
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval
+    const runtimeBlob = new Function('TX_CACHE_NAME', script.slice(start, end) + '\nreturn runtimeBlob;')('transformers-cache') as
+        (url: string, open: (n: string) => Promise<unknown>, doFetch: Doc) => Promise<Blob | null>;
+    const cacheOf = (store: Map<string, Response>) => async () => ({
+        match: async (k: string) => store.get(k)?.clone(),
+        put: async (k: string, r: Response) => { store.set(k, r); },
+    });
+
+    it('stores the runtime on the first fetch and needs no network after that', async () => {
+        const store = new Map<string, Response>();
+        const first = await runtimeBlob(CDN, cacheOf(store), async () => new Response('export {}'));
+        expect(first?.type).toBe('text/javascript');
+        expect(store.has(CDN)).toBe(true);
+        const again = await runtimeBlob(CDN, cacheOf(store), async () => { throw new TypeError('Failed to fetch'); });
+        expect(await again?.text()).toBe('export {}');
+    });
+
+    it('gives null, and stores nothing, when the runtime cannot be fetched', async () => {
+        const store = new Map<string, Response>();
+        expect(await runtimeBlob(CDN, cacheOf(store), async () => { throw new TypeError('Failed to fetch'); })).toBeNull();
+        expect(await runtimeBlob(CDN, cacheOf(store), async () => new Response('', { status: 503 }))).toBeNull();
+        expect(store.size).toBe(0);
+    });
+
+    // import() does not run inside new Function, so the test passes its own.
+    const importWith = (store: Map<string, Response>, imp: (u: string) => Promise<unknown>, doFetch: Doc) => {
+        const from = script.indexOf('let importGen = 0;');
+        const src = script.slice(start, end) + script.slice(from, script.indexOf('\n}\n', from) + 2).replace(/\bimport\(/g, 'imp(');
+        const caches = { open: async () => ({ ...(await cacheOf(store)()), delete: async (k: string) => store.delete(k) }) };
+        // eslint-disable-next-line @typescript-eslint/no-implied-eval
+        return new Function('TX_CACHE_NAME', 'CDN_URL', 'caches', 'fetch', 'imp', src + '\nreturn importRuntime;')(
+            'transformers-cache', CDN, caches, doFetch, imp) as () => Promise<unknown>;
+    };
+    const good = { env: {}, AutoTokenizer: {} };
+
+    it('imports the cached copy, a new module instance each time', async () => {
+        const urls: string[] = [];
+        const load = importWith(new Map([[CDN, new Response('x')]]), async (u) => { urls.push(u); return good; },
+            async () => { throw new TypeError('Failed to fetch'); });
+        expect(await load()).toBe(good);
+        expect(await load()).toBe(good);
+        expect(urls.every(u => u.startsWith('blob:'))).toBe(true);
+        expect(new Set(urls).size).toBe(2);
+    });
+
+    it.each([
+        ['has no exports', async () => ({})],
+        ['does not parse', async () => { throw new SyntaxError('bad'); }],
+    ])('drops a cached copy that %s and imports from the CDN', async (_, blobImport) => {
+        const store = new Map([[CDN, new Response('')]]);
+        const load = importWith(store, (u) => u.startsWith('blob:') ? blobImport() : Promise.resolve(good), async () => new Response('x'));
+        expect(await load()).toBe(good);
+        expect(store.has(CDN)).toBe(false);
+    });
+
+    it('is part of the download step', () => {
+        expect(script).toContain('[CDN_URL, ...data.payload.files]');
     });
 });
 
