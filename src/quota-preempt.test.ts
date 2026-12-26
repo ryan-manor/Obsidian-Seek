@@ -141,7 +141,7 @@ describe('quota + preempt scenarios (Tier-2)', () => {
     // still signals the full rebuild by returning false.
     it('deltaFallback records reason + session count and returns false (S4)', async () => {
         const s = await boot();
-        const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+        const info = vi.spyOn(console, 'debug').mockImplementation(() => {});
         try {
             const fb = (s.orch as unknown as { deltaFallback(r: string, d?: Record<string, unknown>): boolean })
                 .deltaFallback.bind(s.orch);

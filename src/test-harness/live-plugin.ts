@@ -47,7 +47,7 @@ export class LivePlugin {
         (s.embedder as unknown as { modelId: string }).modelId = MODEL_ID;   // a stamp the identity check accepts
         for (const [path, body] of Object.entries(notes)) s.vault.write(path, body, this.tick());
         await s.coldStart();
-        await new Promise(r => setTimeout(r, 30));     // the post-index cache warm
+        await new Promise(r => window.setTimeout(r, 30));     // the post-index cache warm
 
         const embedBatch = s.embedder.embedBatch.bind(s.embedder);
         s.embedder.embedBatch = async (...a: Parameters<typeof embedBatch>) => { this.embedded.push(...(a[0] as string[])); return embedBatch(...a); };

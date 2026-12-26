@@ -508,7 +508,7 @@ export class MultiFieldBM25 {
                 }
                 if (level === 'warn') console.warn(message);
                 else if (level === 'error') console.error(message);
-                else console.info(message);
+                else console.debug(message);
             },
             processTerm,
             // Wrapped so MiniSearch's (text, fieldName) call can't pass fieldName as seekTokenize's opts.

@@ -62,7 +62,7 @@ async function bootWithNote(body: string): Promise<Ctx> {
     const embedded: string[] = [];
     const orig = s.embedder.embedBatch.bind(s.embedder);
     s.embedder.embedBatch = (async (texts: string[]) => { embedded.push(...texts); return orig(texts); }) as typeof s.embedder.embedBatch;
-    const infoSpy = vi.spyOn(console, 'info');
+    const infoSpy = vi.spyOn(console, 'debug');
     return { s, embedded, infoSpy };
 }
 

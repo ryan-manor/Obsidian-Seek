@@ -10,7 +10,7 @@ import { MarkdownChunker, cyrb53Hex, frontmatterOutdated, FRONTMATTER_REV } from
 import { cleanDenseText } from './dense-clean';
 import { extractBaseDocs } from './base-extractor';
 import { bm25fParamsFrom, type Bm25fKnobs } from './bm25f';
-import { MultiFieldBM25, DEFAULT_FIELD_BOOSTS, PREFIX_LAST_TOKEN, FUZZY_BY_LENGTH, ANALYZER_VERSION, BM25_COVERAGE_POW, processQueryTerm } from './bm25';
+import { MultiFieldBM25, DEFAULT_FIELD_BOOSTS, PREFIX_LAST_TOKEN, FUZZY_BY_LENGTH, ANALYZER_VERSION, BM25_COVERAGE_POW } from './bm25';
 import { buildSynonymMap, chunkDeclaresAlias, buildPhraseMap, matchPhrases, SYNONYM_WEIGHT, type SynonymMap, type PhraseSynonymMap } from './synonyms';
 import { aggregateLinkPairs, mineLinkPairsByPath, mineLinkPairsForPaths, type LinkPairCount } from './link-dict';
 import { TaskContextTracker } from './task-context';
@@ -1042,7 +1042,7 @@ export class SearchOrchestrator {
                 onProgress?.(`Indexed ${filesCommitted} files · ${totalChunks} chunks — paused while you search…`);
                 while (!budget.shouldContinue() && !this.disposed && !pauseHit()
                     && performance.now() - waitStart < FULL_PREEMPT_MAX_WAIT_MS) {
-                    await new Promise(resolve => setTimeout(resolve, FULL_PREEMPT_POLL_MS));
+                    await new Promise(resolve => window.setTimeout(resolve, FULL_PREEMPT_POLL_MS));
                 }
                 preemptWaiting = false;
                 preemptWaitMs += performance.now() - waitStart;
@@ -1763,7 +1763,7 @@ export class SearchOrchestrator {
                         if (engineOut.sidecarJob) {
                             sidecarJob = { ...engineOut.sidecarJob, pending: [...carried, ...engineOut.sidecarJob.pending] };
                         } else if (sidecarJob) {
-                            sidecarJob = { ...sidecarJob as SidecarFlushJob, reindexJob: this.reindexJob };
+                            sidecarJob = { ...sidecarJob, reindexJob: this.reindexJob };
                         }
                         engineUnwound = engineOut.quarantineUnwound;
                     }
@@ -2098,7 +2098,7 @@ export class SearchOrchestrator {
         const n = (this.deltaFallbackCounts.get(reason) ?? 0) + 1;
         this.deltaFallbackCounts.set(reason, n);
         // Consoles are invisible on mobile; the beat is the field-observable channel.
-        console.info(`[seek] applyDelta fallback: ${reason} — full cache rebuild (×${n} this session)`
+        console.debug(`[seek] applyDelta fallback: ${reason} — full cache rebuild (×${n} this session)`
             + (detail ? ` ${JSON.stringify(detail)}` : ''));
         this.forensics?.beat('delta-fallback', { reason, sessionCount: n, ...detail });
         return false;
@@ -3388,7 +3388,7 @@ export class SearchOrchestrator {
             const idx = candidateIndices[i];
             // A delta during the query embed may have appended rows the captured block lacks.
             const storedDim = useResident
-                ? (idx < residentScales!.length ? embDim : undefined)
+                ? (idx < residentScales.length ? embDim : undefined)
                 : fetched?.[i]?.q.length;
             candidateChunks.push(alignCandidate(orderedChunks[idx], storedDim, queryVec.length));
             // Soft AND: discount a partial match by coverage^BM25_COVERAGE_POW (bm25.ts), so a match on one rare
@@ -3403,7 +3403,7 @@ export class SearchOrchestrator {
         const denseScoresCand = !denseUsable || (useResident && embDim !== queryVec.length)
             ? new Float64Array(candidateIndices.length)
             : useResident
-                ? cosineInt8Rows(queryVec, residentInt8!, residentScales!, candidateIndices)
+                ? cosineInt8Rows(queryVec, residentInt8, residentScales, candidateIndices)
                 : cosineInt8Vecs(queryVec, fetched!);
         if (dx && denseUsable) this.applyDenseExp(dx, denseScoresCand, candidateChunks, candidateIndices, childBest, frame, queryVec);
         const cosineMs = performance.now() - cosineStart;
@@ -3434,7 +3434,7 @@ export class SearchOrchestrator {
         // Rank the FULL union, not a multiple of topK: one large note can fill a small pool and starve
         // dedupByPath of unique notes.
         const rankPoolSize = candidateChunks.length;
-        const { results: rankedPool, breakdown } = rank(
+        const { results: rankedPool } = rank(
             candidateChunks,
             denseScoresCand,
             new Float64Array(candidateBm25),
@@ -3583,7 +3583,7 @@ export class SearchOrchestrator {
         for (let i = 0; i < frame.orderedChunks.length; i++) {
             const m = frame.orderedChunks[i];
             if (m.lexicalOnly) continue;
-            const parts = await childParts({ ...m, content: bodies.get(m.chunk_id) ?? '' } as Chunk, ts => this.embedder.tokenCounts(ts), spec);
+            const parts = await childParts({ ...m, content: bodies.get(m.chunk_id) ?? '' }, ts => this.embedder.tokenCounts(ts), spec);
             if (!parts.length) continue;
             const { vectors } = await this.embedder.embedBatch(parts.map(embedInput));
             for (const v of vectors) { const q = quantizeInt8(v); parent.push(i); quants.push(q); signs.push(signBitsFromInt8(q.q)); }
@@ -3592,7 +3592,7 @@ export class SearchOrchestrator {
         quants.forEach((v, j) => { q.set(v.q, j * d); s[j] = v.s; });
         const out: ChildIndex = { key, n: quants.length, parent: Int32Array.from(parent), q, s, packed: concatPacked(signs, frame.bytesPerVec) };
         this.childIndexes.set(key, out);
-        console.log(`[seek] child index ${key}: ${out.n} vectors for ${new Set(parent).size} of ${frame.orderedChunks.length} chunks`);
+        console.debug(`[seek] child index ${key}: ${out.n} vectors for ${new Set(parent).size} of ${frame.orderedChunks.length} chunks`);
         return out;
     }
 
@@ -4240,11 +4240,11 @@ export class SearchOrchestrator {
         const plan = planTablePreviews(
             query, results.map(r => snippetPlainText(r.content)), terms, t => this.bm25Cache?.termDocFraction(t) ?? 0);
         if (!plan) return null;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const late = new Promise<null>(res => { timer = setTimeout(() => res(null), TABLE_SCORE_TIMEOUT_MS); });
+        let timer: number | undefined;
+        const late = new Promise<null>(res => { timer = window.setTimeout(() => res(null), TABLE_SCORE_TIMEOUT_MS); });
         const ask = async () => { try { return await this.embedder.tableScores(plan.request); } catch { return null; } };
         const scores = await Promise.race([ask(), late]);
-        clearTimeout(timer);
+        window.clearTimeout(timer);
         return {
             asked: plan.targets.length,
             starts: scores ? pickTableSentences(plan, scores) : new Map<number, number>(),

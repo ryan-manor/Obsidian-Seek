@@ -14,7 +14,7 @@ import { IndexStore, indexDbPrefix } from './index-store';
 import { SeekLogger } from './logger';
 import { Forensics } from './forensics';
 import { RecentSearches } from './recents';
-import { SearchOrchestrator, driftRecoveryDecision, shouldIndexPath, type SearchOverride, type ExperimentOverride } from './search';
+import { SearchOrchestrator, driftRecoveryDecision, type SearchOverride, type ExperimentOverride } from './search';
 import type { ReindexJob } from './reindex-job';
 import type { Bm25fKnobs } from './bm25f';
 import { SeekNativeModal, useNativeSearch } from './native-modal';

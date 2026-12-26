@@ -103,7 +103,8 @@ export function webviewMajor(ua: string): number | null {
 // True on an Android device whose WebView is too old (or unreadable) for the GPU default.
 export function androidWebviewTooOld(): boolean {
     if (!Platform.isMobile || Platform.isIosApp) return false;
-    const major = webviewMajor(globalThis.navigator?.userAgent ?? '');
+    const nav = window.navigator;   // the WebView version, which Platform doesn't expose
+    const major = webviewMajor(nav?.userAgent ?? '');
     return major === null || major < ANDROID_MIN_WEBVIEW_FOR_WEBGPU;
 }
 

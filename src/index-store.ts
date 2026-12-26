@@ -60,7 +60,7 @@ async function rerunAfterSuspend<T>(op: () => Promise<T>): Promise<T> {
     for (let i = 0; ; i++) {
         try { return await op(); } catch (e) {
             if (i >= SUSPEND_RETRY_MS.length || !isSuspendAbort(e)) throw e;
-            await new Promise(ok => setTimeout(ok, SUSPEND_RETRY_MS[i]));
+            await new Promise(ok => window.setTimeout(ok, SUSPEND_RETRY_MS[i]));
         }
     }
 }

@@ -571,7 +571,7 @@ async function raiseSeqFloorRaw(adapter: DataAdapter, indexDir: string, deviceId
         const parsed: unknown = JSON.parse(await adapter.read(metaPathFor(indexDir, deviceId)));
         if (parsed && typeof parsed === 'object') obj = parsed as Record<string, unknown>;
     } catch { /* absent/torn meta → write a floor-only stub; readDeviceMeta rejects it as a version gate, which is correct — only the floor needs to survive */ }
-    const prev = typeof obj.seqFloor === 'number' && Number.isFinite(obj.seqFloor) ? (obj.seqFloor as number) : 0;
+    const prev = typeof obj.seqFloor === 'number' && Number.isFinite(obj.seqFloor) ? obj.seqFloor : 0;
     if (floor <= prev) return;
     obj.seqFloor = floor;
     if (typeof obj.deviceId !== 'string') obj.deviceId = deviceId;
